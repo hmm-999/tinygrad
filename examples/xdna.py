@@ -65,15 +65,17 @@ def matmul():
     print(f'[{m},{k}] @ [{k},{n}]: PASS, {elapsed:.3f}s replay incl. staging/readback, '
           f'{submissions} matrix submissions, {size} byte packets, max error {np.max(np.abs(actual-reference)):.3g}',flush=True)
 
-def transformer():
+def transformer(max_context=16, prefill=4, kv_dtype='float16'):
   """Check the existing transformer implementation, using identical random CPU/NPU weights."""
   import time
   import numpy as np
-  from tinygrad import Tensor, TinyJit, UOp, Context
+  from tinygrad import Tensor, TinyJit, UOp, Context, dtypes
   from tinygrad.llm.model import TransformerBlock, TransformerConfig
   from tinygrad.nn.state import get_state_dict
   cfg = TransformerConfig(num_blocks=1,dim=576,hidden_dim=1536,n_heads=9,n_kv_heads=3,norm_eps=1e-5,vocab_size=49152,
-                          head_dim=64,rope_theta=100000.,rope_dim=64,v_head_dim=64,max_context=16)
+                          head_dim=64,rope_theta=100000.,rope_dim=64,v_head_dim=64,max_context=max_context)
+  if prefill < 1 or max_context < prefill+4: raise ValueError('context must fit the prefill and four decode inputs')
+  if kv_dtype not in ('float16','float32'): raise ValueError('cache dtype must be float16 or float32')
   rng = np.random.default_rng(29)
   with Context(DEV='CPU'):
     cpu = TransformerBlock(cfg)
@@ -83,19 +85,23 @@ def transformer():
   with Context(DEV='XDNA'):
     npu = TransformerBlock(cfg)
     for n,v in get_state_dict(npu).items(): v.replace(Tensor(weights[n],device='XDNA')).realize()
+  for block,device in ((cpu,'CPU'),(npu,'XDNA')):
+    with Context(DEV=device):
+      block._init_state(Tensor.empty(1,prefill,cfg.dim,device=device))
+      block.cache_kv = block.cache_kv.cast(getattr(dtypes,kv_dtype)).realize()
   @TinyJit
   def decode(x,pos): return npu(x,(pos,))[0].realize()
 
   # Includes JIT capture/replay, the final cache slot, and reuse from position 0.
-  # The gap before slot 15 remains zero on both devices; it is a bounds test.
-  previous = np.zeros((2,1,3,16,64),dtype=np.float16)
-  for pos,tokens in ((0,4),(4,1),(5,1),(6,1),(7,1),(15,1),(0,4)):
+  # The gap before the final slot remains zero on both devices; it is a bounds test.
+  previous = np.zeros((2,1,3,max_context,64),dtype=kv_dtype)
+  for pos,tokens in ((0,prefill),*((prefill+i,1) for i in range(4)),(max_context-1,1),(0,prefill)):
     a = rng.normal(size=(1,tokens,576)).astype(np.float32)
     with Context(DEV='CPU'): expected = cpu(Tensor(a,device='CPU'),(pos,))[0].numpy()
     with Context(DEV='XDNA'):
       x = Tensor(a,device='XDNA').realize()
       start = time.perf_counter()
-      actual = (npu(x,(pos,))[0] if tokens != 1 else decode(x,UOp.variable('pos',0,15).bind(pos))).numpy()
+      actual = (npu(x,(pos,))[0] if tokens != 1 else decode(x,UOp.variable('pos',0,max_context-1).bind(pos))).numpy()
       elapsed = time.perf_counter()-start
       cache = npu.cache_kv.numpy()
     np.testing.assert_allclose(actual,expected,rtol=3e-4,atol=3e-4,equal_nan=False)
@@ -113,9 +119,12 @@ if __name__ == '__main__':
   mode.add_argument('--matmul', action='store_true', help='validate streamed model-sized matrix multiplication')
   mode.add_argument('--transformer', action='store_true', help='validate a complete transformer block and KV-cache decode against CPU')
   parser.add_argument('--steps', type=int, default=200)
+  parser.add_argument('--max-context', type=int, default=16, help='cache capacity for --transformer')
+  parser.add_argument('--prefill', type=int, default=4, help='prefill token count for --transformer')
+  parser.add_argument('--kv-dtype', choices=('float16','float32'), default='float16', help='cache storage for --transformer')
   args = parser.parse_args()
   if args.steps < 1: parser.error('--steps must be positive')
   if args.probe: probe()
   elif args.matmul: matmul()
-  elif args.transformer: transformer()
+  elif args.transformer: transformer(args.max_context,args.prefill,args.kv_dtype)
   else: train(args.steps)

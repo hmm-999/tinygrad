@@ -32,7 +32,12 @@ DEV=XDNA python -c 'from tinygrad import Tensor; print((Tensor([1, 2, 3])+7).num
 DEV=XDNA python -m examples.xdna --steps 200
 DEV=XDNA python -m examples.xdna --matmul
 python -m examples.xdna --transformer
+python -m examples.xdna --transformer --max-context 1024 --prefill 17
+python -m examples.xdna --transformer --max-context 1024 --prefill 17 --kv-dtype float32
 python -m examples.xdna_llm --verify --tokens 4
+# Longer prompt, crossing the original 16-position boundary
+python -m examples.xdna_llm --verify --tokens 4 --max-context 1024 \
+  --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the'
 ```
 
 The training command runs a small two-layer network on XOR. It exercises random
@@ -58,6 +63,8 @@ decoding, and stops at EOS or `--tokens`. Tokenization and the final argmax run 
 the host; embedding selection and every layer producing the logits run on XDNA.
 `--verify` compares all 49,152 logits and the chosen token against tinygrad CPU at
 each step. The example selects devices explicitly; `DEV=XDNA` is unnecessary.
+It defaults to a 1,024-position float32 KV cache. `--kv-dtype float16` saves cache
+memory but can exceed the CPU comparison tolerance on some prompts.
 
 `Tensor(..., device="XDNA")` selects the NPU explicitly. `XDNA:1` selects
 `/dev/accel/accel1`. The backend does not silently move unsupported kernels to the
@@ -159,6 +166,12 @@ results are checked with tolerances against independent references.
 - Larger kernels can split a provably independent outer loop with nonnegative
   affine memory indices. Tested examples include 100,003-element pointwise work
   and reductions over 2,003 rows. Masked tails preserve untouched output bytes.
+- Nested loop windows can select heads and token regions separately, using the
+  current symbolic cache position to compute staging offsets. A complete reduction
+  over a small slice of a large allocation can also fit in a single window.
+  Proven constant strides allow the runtime to pack only the selected elements.
+  The backing allocation does not have to fit in tile SRAM. See the context
+  extension below for its bounds and control-flow checks.
 - Plain float32 matrix multiplication can stream both inputs and keep partial
   sums on the tile across reduction chunks. Transposed input storage and uneven
   tails are supported, including reductions split across head and head-dimension
@@ -171,9 +184,9 @@ results are checked with tolerances against independent references.
   to separate these operations. This conservative choice adds dispatches.
 - Masked contiguous float32 row gathers with int32 indices can stream large
   embedding tables. The NPU requests rows and the host transports their bytes;
-  this is not direct device DMA from arbitrary embedding rows. Other large
-  non-affine gathers, general multidimensional tiling, and other long reductions
-  are unfinished. The conservative
+  this is not direct device DMA from arbitrary embedding rows. Arbitrary large
+  non-affine gathers and reductions whose working set cannot fit in a window
+  remain unsupported outside the matrix streamer. The conservative
   tiler raises `NotImplementedError` for these cases. An optimizer can flatten
   an otherwise simple matrix operation into a non-affine access pattern.
   Bounded non-affine accesses can retain their entire access window if that
@@ -220,7 +233,7 @@ key / value projections, RoPE, causal grouped-query attention, output projection
 SwiGLU, and both residual additions through the normal model API.
 
 Weights and activations are float32; the model's existing KV cache uses float16.
-The test uses a **16-position cache**, compares every block output and cache
+The baseline test uses a **16-position cache**, compares every block output and cache
 against CPU, and checks that writes leave the prefix and suffix outside the
 updated positions unchanged. Decode positions are a bound symbolic variable,
 so JIT replay must use the new position rather than the capture-time value.
@@ -233,11 +246,20 @@ Also, a scalar reduction accumulator can be initialized inside nested loops if
 those loops are guaranteed to execute and the initialization is unconditional.
 Conditional or possibly empty initialization paths are rejected.
 
-This validates one block with random weights and a short context. It does not
-validate pretrained model quality, all layers together, embedding lookup, the
-vocabulary projection, or longer contexts. The scalar single-tile implementation
+This validates one block with random weights. It does not validate pretrained
+model quality, all layers together, embedding lookup, or the vocabulary
+projection. The scalar single-tile implementation
 also remains slow: block timings include host copies, compilation when needed,
 and context switches, and must not be quoted as full-model generation speed.
+
+The extended tests use **1,024-position caches** in float16 and float32, with a
+17-token prefill. They check
+decode at positions 17–20, JIT replay at position 1,023, and reuse from position
+zero, including exact preservation of all untouched cache storage. The gap before
+the final slot remains zero, so that step is a bounds test rather than a filled
+1,024-token conversation. Separate attention cases use dense nonzero K/V history
+of length 1,009 and 17 causal queries in both storage precisions, compared against
+NumPy.
 
 ## Pretrained model execution
 
@@ -247,15 +269,34 @@ The loader maps ordinary dense Llama safetensors to tinygrad's existing model an
 preserves the tied embedding/output weights. It explicitly rejects unsupported
 RoPE scaling, quantization, sliding attention, and multi-device loading. Checkpoint
 bfloat16 weights are widened once on the CPU to float32, then copied to the NPU.
-Activations are float32 and KV storage is float16.
+Activations and, by default, KV storage are float32. The example initializes the
+same cache dtype on both devices; the shared Transformer keeps its usual float16
+default. `--kv-dtype float16` selects the smaller cache explicitly.
 
-The default prompt is `The capital of France is`. The verified four-token
-completion was ` Paris. Paris is`, with matching CPU and NPU greedy tokens at
-every step. This covers prefill, decode, JIT capture, and replay. The measured
-prefill took 152 seconds and the three decode steps took 89–90 seconds each,
+The default prompt is `The capital of France is`. The original **16-position,
+float16-cache baseline** completed ` Paris. Paris is`, with matching CPU and NPU
+greedy tokens at every step. This covered prefill, decode, JIT capture, and replay.
+The measured prefill took 152 seconds and the three decode steps took 89–90 seconds each,
 including compilation when needed, staging, and readback.
 These are full-model wall times, not compute-only measurements or FastFlowLM
 performance. Warm compiler caches and host load affect subsequent runs.
+
+With the **1,024-position float32 cache**, the 17-token prompt
+`Paris is the capital of France. Berlin is the capital of Germany. Rome is the`
+completed ` capital of Italy.`. All 49,152 logits passed the tighter float32
+comparison at each step, with matching greedy tokens through JIT replay:
+
+| Phase | Generated token | NPU inference wall time | Maximum absolute logit difference |
+| --- | --- | ---: | ---: |
+| Prefill, 17 input tokens | ` capital` | 319.99 s | 0.00009155 |
+| First decode, position 17 | ` of` | 131.44 s | 0.00007915 |
+| JIT capture, position 18 | ` Italy` | 125.47 s | 0.00005746 |
+| JIT replay, position 19 | `.` | 127.49 s | 0.00005341 |
+
+These measurements exclude model loading and CPU-reference execution. They use a
+different prompt, cache capacity, and cache dtype from the original baseline,
+so they are not a controlled performance comparison. They validate a short
+populated sequence in a larger allocation, not a filled 1,024-token model run.
 
 At the current tile sizes, one-token decode requires 1,728 matrix submissions per
 transformer layer and 13,824 for the vocabulary head: **65,664 synchronous matrix
@@ -263,20 +304,89 @@ submissions per token**, before copies and other operations. This explains why
 supporting the model's shapes is only the first step. Larger matrix tiles, vector
 instructions, and pipelined DMA/submission are needed to use the hardware well.
 
-Full-model comparisons use `rtol=1e-3, atol=5e-3` and require identical greedy
-tokens. In the initial run, maximum absolute logit differences were 0.00343 for
-prefill and 0.00425 for decode. A diagnostic with float32 KV caches reduced the
-prefill maximum to 0.000079, supporting accumulated cache-conversion differences
-as the main cause. Half conversion uses rounding to nearest even and flushes
-subnormals to zero; tiny differences entering the cache can also round to adjacent
-half values. This tolerance is a regression bound for the tested execution,
-not a model-quality guarantee for arbitrary prompts.
+Float32-cache comparisons use `rtol=2e-4, atol=2e-4`; the optional float16 cache
+retains `rtol=1e-3, atol=5e-3`. Both require finite logits and identical greedy
+tokens. The initial half-cache run had maximum logit differences of 0.00343 for
+prefill and 0.00425 for decode. A float32-cache diagnostic reduced the prefill
+maximum to 0.000079. Half conversion uses rounding to nearest even and flushes
+subnormals to zero; small differences entering the cache can also round to
+adjacent half values and accumulate through the layers.
 
-The example restricts the cache to **16 positions**, and the prompt plus decode
-inputs must fit. It is a plain completion demonstration, not a full chat
+A 17-token prompt with a 1,024-position half cache passed the first two steps but
+failed the third: 7 of 49,152 logits exceeded its tolerance, with a maximum error
+of 0.00704 among those failures. The threshold was not relaxed. This is why the
+example now defaults to float32 cache storage. These tolerances are regression
+bounds, not a model-quality guarantee for arbitrary prompts.
+
+The example defaults to a **1,024-position cache**, and the prompt plus decode
+inputs must fit. For this model, float32 K/V storage uses 1,536 bytes per position
+per layer: **45 MiB** across 30 layers at this capacity. Float16 halves that to
+22.5 MiB. Weights, activations,
+staging allocations, and the CPU reference model use additional memory.
+It is a plain completion demonstration, not a full chat
 interface or a long-context benchmark. Decode uses TinyJit with a symbolic cache
 position. The first decode executes normally, the second captures, and subsequent
 decodes replay the captured programs with updated inputs and positions.
+
+### How larger cache windows work
+
+The original 16-position restriction came from staging geometry, not the driver's
+allocation limit. With a larger cache, adjacent heads are farther apart in memory.
+The first tiler included those unused gaps in its contiguous argument envelope.
+Symbolic cache positions could also make a small access look as large as every
+possible position combined.
+
+[The window planner](../../tinygrad/renderer/xdna_window.py) fixes a prefix of
+nested loops and stages a bounded region for the remaining work. It serializes
+checked integer address expressions, so the host computes byte-copy offsets from
+the actual loop coordinates and JIT scalar values. Arithmetic on tensor values
+still runs on the NPU. The kernel receives the coordinates and window bases in
+the packet header, and the runtime clips transfers to each backing allocation.
+Read-modify-write staging preserves bytes outside the selected cache update.
+
+Some reductions read one channel across all tokens. In the float32 cache, those
+values are 64 elements apart: a 1,024-token channel spans almost 256 KiB but
+contains only 4 KiB of values. The planner proves constant strides and offsets
+for all accesses, then uses their greatest common divisor to remove the gaps.
+The runtime copies only those elements and clips padded positions to the backing
+allocation; the generated kernel divides its relative index by the proven stride.
+Strided stores copy back only selected elements, preserving intervening bytes.
+The reduction itself remains whole on the NPU. This currently uses host packing;
+a future strided-DMA implementation could transport the same regions directly.
+
+Grouped-query attention also introduces divisions and remainders when reshaping
+a symbolic sequence length. The planner uses declared loop bounds to prove, for
+example, `(head * length + token) % length == token` when `0 <= token < length`.
+It preserves loop identities through simplification and rejects address arithmetic
+that could overflow. Tiling a reduction across its accumulator lifetime is
+rejected; a bounded reduction slice is executed whole. Dynamic windows currently
+support scalar accesses and int32 scalar parameters, at most eight selected loop
+axes and 16 parameters, and backing allocations smaller than 2 GiB each. Header
+coordinates and address expressions must remain representable as signed int32.
+
+### What FastFlowLM does
+
+The sources inspected here are pinned to FastFlowLM commit
+[`f2122e352775`](https://github.com/ROCm/FastFlowLM/tree/f2122e352775a3f995d644dcac3e6fc028586bcf).
+Its [generic decode attention design](https://github.com/ROCm/FastFlowLM/blob/f2122e352775a3f995d644dcac3e6fc028586bcf/flm-dev-kit/FLM_Xclbin/generic_decoding_layer/README.md#kv-path)
+keeps K/V history in DDR and streams 16-token chunks through memory and compute
+tiles. Paired compute cores implement online softmax: running maxima, rescaling,
+normalization sums, and weighted values carry across chunks. The full history
+does not need to reside in compute-tile SRAM, and attention need not materialize
+the full score matrix.
+
+The [Llama engine](https://github.com/ROCm/FastFlowLM/blob/f2122e352775a3f995d644dcac3e6fc028586bcf/flm-dev-kit/FLM_DLL/detail/llama_npu/llama_npu.cpp)
+allocates a bf16 cache BO per layer, constructs DMA/control sequences, and can
+execute the layers as a run list when preemption is disabled. Its
+[developer kit](https://github.com/ROCm/FastFlowLM/tree/f2122e352775a3f995d644dcac3e6fc028586bcf/flm-dev-kit)
+also contains model-specific kernels and a Q4NX weight-layout converter.
+
+Those are useful architectural references. This tinygrad change implements
+bounded staging for the existing tensor operations; it still materializes
+attention intermediates and uses one compute tile with synchronous submission.
+Fused online attention, strided DMA, vector/matrix instructions, and batching are
+separate performance work. No FastFlowLM, XRT, or HRX library is linked into this
+runtime.
 
 ### How embedding lookup fits
 
@@ -300,8 +410,8 @@ out-of-range, repeated, and changing JIT indices, plus corrupt device requests.
 # ABI/contract tests; hardware test skips unless explicitly enabled
 python -m pytest test/device/xdna -x -q -n12
 
-# Includes real hardware execution; one worker owns the hardware test suite
-RUN_XDNA=1 python -m pytest test/device/xdna -x -q -n12
+# Includes real hardware execution; one worker owns all NPU cases, so allow ten minutes
+TEST_TIMEOUT=600 RUN_XDNA=1 python -m pytest test/device/xdna -x -q -n12
 DEV=CPU python -m pytest test/runtime/test_llm_hf.py test/null/test_llm_tokenizer.py -x -q -n12
 python -m mypy tinygrad/
 python -m ruff check .
@@ -318,9 +428,9 @@ timeout does not establish correctness. Use the existing
 
 ## Work toward LLM-scale execution
 
-1. Extend attention tiling to larger KV caches and prompts, then validate longer
-   pretrained sequences and chat templates. The current full-model example
-   establishes short-context execution only.
+1. Validate longer populated pretrained sequences and chat templates beyond the
+   current prompt tests. Extend cache capacity beyond 1,024 positions once the
+   remaining reduction windows and memory costs are bounded.
 2. Map work to multiple compute tiles and use AIE vector/matrix instructions,
    especially bfloat16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while

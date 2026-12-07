@@ -293,6 +293,20 @@ class TestXDNAHardware(unittest.TestCase):
       np.testing.assert_array_equal(actual.view(np.uint32),expected.view(np.uint32))
     from examples.xdna import transformer
     transformer()
+    transformer(max_context=1024,prefill=17)
+    transformer(max_context=1024,prefill=17,kv_dtype='float32')
+    # Dense, nonzero history and an uneven length exercise every KV position.
+    q = rng.normal(size=(1,9,17,64)).astype(np.float32)
+    k,v = (rng.normal(size=(1,3,1009,64)).astype(np.float16) for _ in range(2))
+    scores = q @ np.repeat(k.astype(np.float32),3,axis=1).transpose(0,1,3,2) / np.float32(8)
+    mask = np.where(np.arange(1009)[None,:] <= np.arange(17)[:,None]+992,0.,-np.inf).astype(np.float32)
+    scores += mask
+    probs = np.exp(scores-scores.max(axis=-1,keepdims=True))
+    expected = probs/probs.sum(axis=-1,keepdims=True) @ np.repeat(v.astype(np.float32),3,axis=1)
+    for kv_dtype in (np.float16,np.float32):
+      actual = tensor(q).scaled_dot_product_attention(tensor(k.astype(kv_dtype)),tensor(v.astype(kv_dtype)),
+                                                     attn_mask=tensor(mask),enable_gqa=True).numpy()
+      np.testing.assert_allclose(actual,expected,rtol=3e-4,atol=3e-4)
     maps = pathlib.Path('/proc/self/maps').read_text().lower()
     self.assertNotIn('libxrt', maps)
     self.assertNotIn('libhrx', maps)

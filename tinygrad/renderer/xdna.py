@@ -6,6 +6,7 @@ from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.renderer.xdna_gemm import match_gemm, render_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
+from tinygrad.renderer.xdna_window import window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -174,8 +175,7 @@ class XDNARenderer(ClangRenderer):
   buffer_suffix = ''
   code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC:lambda x,dtype:f'tg_truncf({x})'}
   type_map = {**ClangRenderer.type_map, dtypes.int64:'long long', dtypes.uint64:'unsigned long long'}
-  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:
-    f"for (int {ctx[x]} = tg_start; {ctx[x]} < tg_end; {ctx[x]}++) {{" if ctx.tiling and x is ctx.tiling[0] else None)]) \
+  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:ctx.render_range(x))]) \
     + ClangRenderer.string_rewrite
 
   def __init__(self, target:Target): self.target, self.compiler = target, XDNACompiler()
@@ -193,13 +193,27 @@ class XDNARenderer(ClangRenderer):
     total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
     if total > MAX_PACKET_BYTES and (gather:=match_gather(uops)) is not None: return render_gather(gather)
     if total > MAX_PACKET_BYTES and (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
-    self.tiling = affine_tiles(uops) if total > MAX_PACKET_BYTES else None
+    self.tiling, self.windowing = None, None
+    if total > MAX_PACKET_BYTES:
+      try: self.tiling = affine_tiles(uops)
+      except NotImplementedError: self.windowing = window_plan(uops)
     return super().render(uops)
 
+  def render_range(self, x:UOp):
+    if self.windowing and x in self.windowing[0]:
+      i,n = self.windowing[0].index(x),len(self.windowing[0])
+      return f'for (int {self[x]} = tg_window[{i}]; {self[x]} < tg_window[{n+i}]; {self[x]}++) {{'
+    if self.tiling and x is self.tiling[0]: return f'for (int {self[x]} = tg_start; {self[x]} < tg_end; {self[x]}++) {{'
+    return None
+
   def render_index(self, x:UOp, buf:UOp, idx:UOp):
+    if self.windowing and buf in self.windowing[1] and buf.addrspace != AddrSpace.ALU:
+      p = self.windowing[1].index(buf)
+      i,step = 2*len(self.windowing[0])+p,self.windowing[2]['params'][p]['step']
+      return f'({self[buf]}+((({self[idx]})-tg_window[{i}])/{step}))'
     if self.tiling and buf in self.tiling[3]:
       base, stride, _ = self.tiling[3][buf]
-      return f'({self[buf]}+({self[idx]})-({base//buf.dtype.itemsize}+{stride//buf.dtype.itemsize}*tg_start))'
+      return f'({self[buf]}+(({self[idx]})-({base//buf.dtype.itemsize}+{stride//buf.dtype.itemsize}*tg_start)))'
     return super().render_index(x, buf, idx)
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
@@ -229,6 +243,19 @@ class XDNARenderer(ClangRenderer):
   return v.f;
 }
 '''+source
+    if self.windowing:
+      axes,params,meta = self.windowing
+      if [p for _,(p,_) in bufs] != params: raise NotImplementedError('XDNA window parameter order mismatch')
+      count = 2*len(axes)+len(params)
+      call_args = [f'*({cast})' if p['scalar'] else cast for u,p in zip(params,meta['params'])
+                   for cast in [f'({self.render_dtype(u.dtype)}*)(out+{p["offset"]})']]
+      source = f'static int tg_window[{count}];\n'+source
+      source += f'''\nvoid tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
+  for (unsigned int i=0; i<{count}; i++) tg_window[i]=((const int*)in)[i];
+  for (unsigned int i=0; i<{meta['size']}; i++) out[i]=in[i];
+  {function_name}({', '.join(call_args)});
+}}\n'''
+      return json.dumps({**meta,'source':source},sort_keys=True)
     offset, params, call_args = (64 if self.tiling else 0), [], []
     for _, (param, mutable) in bufs:
       scalar = param.addrspace == AddrSpace.ALU

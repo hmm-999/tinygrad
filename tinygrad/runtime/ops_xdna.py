@@ -7,6 +7,7 @@ from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import gemm_layout, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
+from tinygrad.renderer.xdna_window import validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
 
@@ -15,6 +16,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'window' in meta:
+    validate_window(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'gather' in meta:
     validate_gather(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -49,6 +53,7 @@ class XDNAProgram(Program['XDNADevice']):
     for (_, space, dtype, shape), p in zip(self.signature, self.meta['params']):
       if (space == AddrSpace.ALU) != p['scalar'] or prod(to_max_shape(shape))*dtype.itemsize != p['buffer_size']:
         raise ValueError("XDNA argument storage does not match its signature")
+      if 'window' in self.meta and p['itemsize'] != dtype.itemsize: raise ValueError('XDNA window element size does not match its signature')
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA currently uses a single tile per kernel")
@@ -66,6 +71,7 @@ class XDNAProgram(Program['XDNADevice']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
       if 'gemm' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
+      if 'window' in self.meta: return self._window(args,wait,timeout)
       trips, chunk = self.meta['tiles']
       elapsed = 0.0
       for tile_start in range(0, trips, chunk):
@@ -91,6 +97,33 @@ class XDNAProgram(Program['XDNADevice']):
         result = out.read(len(packet))
         for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
       return elapsed if wait else None
+
+  def _window(self, args, wait, timeout):
+    elapsed = 0.0
+    for coords,ends,bases in window_steps(self.meta,args):
+      packet,transfers = bytearray(self.meta['size']),[]
+      header = coords+ends+bases
+      struct.pack_into('<'+'i'*len(header),packet,0,*header)
+      for arg,(_,_,dtype,_),p,base in zip(args,self.signature,self.meta['params'],bases):
+        if p['scalar']: struct.pack_into('<'+unwrap(dtype.fmt),packet,p['offset'],arg)
+        else:
+          itemsize,step = p['itemsize'],p['step']
+          lo = max(0,(-base+step-1)//step)
+          hi = min(p['size']//itemsize,(p['buffer_size']//itemsize-base+step-1)//step)
+          if hi <= lo: continue
+          for start,end in ([(lo,hi)] if step == 1 else ((i,i+1) for i in range(lo,hi))):
+            offset,size = p['offset']+start*itemsize,(end-start)*itemsize
+            address = arg+(base+start*step)*itemsize
+            packet[offset:offset+size] = ctypes.string_at(address,size)
+            if p['write']: transfers.append((address,offset,size))
+      self.dev.packet_in.write(packet)
+      self.dev.packet_out.write(b'\xa5'*len(packet))
+      start = time.perf_counter()
+      self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
+      elapsed += time.perf_counter()-start
+      result = self.dev.packet_out.read(len(packet))
+      for address,offset,size in transfers: ctypes.memmove(address,result[offset:offset+size],size)
+    return elapsed if wait else None
 
   def _gather(self, args, wait, timeout):
     g = self.meta['gather']
