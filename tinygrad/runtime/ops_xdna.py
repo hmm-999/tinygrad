@@ -62,7 +62,7 @@ class XDNAProgram(Program['XDNADevice']):
         raise ValueError('XDNA GEMM dtypes do not match its signature')
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
-    if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA currently uses a single tile per kernel")
+    if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA uses a compile-time tile layout")
     if len(args) != len(self.signature): raise ValueError("XDNA argument count mismatch")
     self.dev.raw.check_open()
     with self.dev.raw.lock:
@@ -198,6 +198,8 @@ class XDNAProgram(Program['XDNADevice']):
     # The driver syncs whole buffer objects. A batch of compact FP32 result
     # tiles fits the existing single-packet output allocation.
     if output_size < size and batch*output_size <= MAX_PACKET_BYTES: out = self.dev.packet_out
+    compute_tiles = g.get('compute_tiles',1)
+    per_tile = batch//compute_tiles
     axes = reduction_axes(g)
     k_packets = prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
     elapsed,used = 0.0,0
@@ -209,23 +211,28 @@ class XDNAProgram(Program['XDNADevice']):
       start = time.perf_counter()
       self.dev.raw.run([inp,out],timeout_ms=10000 if timeout is None else timeout)
       duration = time.perf_counter()-start
-      result = out.read(used*output_size)
+      result = out.read(((compute_tiles-1)*per_tile+used)*output_size)
       for slot,row,col,rows,cols in finished:
         for r in range(rows):
           begin = slot*output_size+r*tn*4
           ctypes.memmove(c+4*((row+r)*n+col),result[begin:begin+cols*4],cols*4)
       return duration
     for row in range(0,m,tm):
-      for col in range(0,n,tn):
-        rows,cols = min(tm,m-row),min(tn,n-col)
+      rows = min(tm,m-row)
+      for first_col in range(0,n,tn*compute_tiles):
+        # Each tile owns a contiguous slice of the DMA batch and its own K
+        # accumulator. A missing column block leaves that tile's slots zero.
+        columns = [(lane*per_tile,col,min(tn,n-col)) for lane,col in enumerate(range(first_col,min(n,first_col+tn*compute_tiles),tn))]
         for ki,(ashift,bshift,depth,reset) in enumerate(reduction_tiles(g,tk)):
-          base = used*size
-          struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
-          pack_rectangle(packet,base+aoff,a+itemsize*(abase+row*am+ashift),rows,depth,am,ak,tk,itemsize)
-          pack_rectangle(packet,base+boff,b+itemsize*(bbase+bshift+col*bn),depth,cols,bk,bn,tn,itemsize)
-          if ki+1 == k_packets: finished.append((used,row,col,rows,cols))
+          for lane_base,col,cols in columns:
+            slot = lane_base+used
+            base = slot*size
+            struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
+            pack_rectangle(packet,base+aoff,a+itemsize*(abase+row*am+ashift),rows,depth,am,ak,tk,itemsize)
+            pack_rectangle(packet,base+boff,b+itemsize*(bbase+bshift+col*bn),depth,cols,bk,bn,tn,itemsize)
+            if ki+1 == k_packets: finished.append((slot,row,col,rows,cols))
           used += 1
-          if used == batch:
+          if used == per_tile:
             elapsed += dispatch()
             packet,used,finished = bytearray(size*batch),0,[]
     # Unused packets have zero headers: no multiply, accumulator reset, or result.

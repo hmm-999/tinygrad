@@ -89,8 +89,8 @@ class TestXDNABF16(unittest.TestCase):
       result = BF16Linear(w,residual=True)(x)
       specs = [json.loads(do_to_program(call.src[0],renderer()).src[2].arg) for call in result.schedule_linear().src
                if call.op is Ops.CALL and call.src[0].op is Ops.SINK]
-    self.assertEqual([(g['shape'],g['input_dtype'],g['tile_k']) for spec in specs if (g:=spec.get('gemm'))],
-                     [([3,49152,576],'bfloat16',192)])
+    self.assertEqual([(g['shape'],g['input_dtype'],g['tile_k'],g['compute_tiles']) for spec in specs if (g:=spec.get('gemm'))],
+                     [([3,49152,576],'bfloat16',192,2)])
     self.assertFalse(any(s.get('window',{}).get('chunk') == 1 and s['window']['axes'] == [49152] for s in specs))
 
   def test_realize_map_peels_only_explicit_bf16_widening(self):
@@ -258,10 +258,10 @@ class TestXDNABF16(unittest.TestCase):
         self.assertEqual(bytes(source),source_bytes)
 
   def test_split_bf16_gemm_runtime_to_compiled_scalar_packets(self):
-    for compact in (False,True):
-      with self.subTest(compact=compact): self.check_split_bf16_packets(compact)
+    for compact,tiles in ((False,1),(True,1),(True,2)):
+      with self.subTest(compact=compact,tiles=tiles): self.check_split_bf16_packets(compact,tiles)
 
-  def check_split_bf16_packets(self, compact):
+  def check_split_bf16_packets(self, compact, tiles):
     import numpy as np
     m,n,k,segments,depth = 5,67,135,5,27
     shape = [m,n,k]
@@ -272,10 +272,12 @@ class TestXDNABF16(unittest.TestCase):
                       for i,(count,width) in enumerate(((m*n,4),(m*k,2),(k*n,2)))],
             'size':size,'batch':16}
     if compact: meta['output_size'] = gemm_output_size(shape)
+    if tiles == 2: meta['gemm']['compute_tiles'] = tiles
     output_size = meta.get('output_size',size)
     validate_gemm(meta)
     source = json.loads(render_gemm(meta,native_bf16=False))['source']
-    kernel = self.compile_source(source,'tinygrad_kernel',[UOp.param(i,dtypes.uint8,(16*s,)) for i,s in enumerate((size,output_size))],cxx=True)
+    params = [UOp.param(i,dtypes.uint8,(16*s,)) for i,s in enumerate((size,output_size))]
+    kernels = [self.compile_source(source,'tinygrad_kernel',params,cxx=True) for _ in range(tiles)]
     class Packet:
       def __init__(self, length): self.data = bytearray(length)
       def write(self,data):
@@ -299,7 +301,7 @@ class TestXDNABF16(unittest.TestCase):
         header = struct.unpack_from('<4I',dev.batch_in.data,slot*size)
         headers.append(header)
         if header == (0,0,0,0): self.assertEqual(dev.batch_in.data[slot*size:(slot+1)*size],bytes(size))
-        kernel(src+slot*size,dst+slot*output_size)
+        kernels[slot//(16//tiles)](src+slot*size,dst+slot*output_size)
       self.assertEqual(bytes(dev.batch_in.data),before)
       submissions.append(headers)
     dev.raw = SimpleNamespace(run=run)
@@ -310,8 +312,16 @@ class TestXDNABF16(unittest.TestCase):
     a_store = (ctypes.c_ubyte*(3+m*k*2+13))()
     b_store = (ctypes.c_ubyte*(5+k*n*2+11))()
     c_store = (ctypes.c_ubyte*(7+m*n*4+9))()
-    expected_headers = [(rows,cols,depth,int(segment == 0))
-                        for rows in (4,1) for cols in (32,32,3) for segment in range(segments)]
+    idle = (0,0,0,0)
+    per_tile = 16//tiles
+    streams = [[] for _ in range(tiles)]
+    for rows in (4,1):
+      for first in range(0,n,32*tiles):
+        for lane in range(tiles):
+          cols = min(32,n-first-32*lane)
+          streams[lane].extend((rows,cols,depth,int(seg==0)) if cols>0 else idle for seg in range(segments))
+    for headers in streams: headers.extend([idle]*(-len(headers)%per_tile))
+    expected_batches = [[h for stream in streams for h in stream[at:at+per_tile]] for at in range(0,len(streams[0]),per_tile)]
     for iteration in range(2):
       a_bits,b_bits = [(rng.standard_normal(shape).astype(np.float32).view(np.uint32)>>16).astype(np.uint16)
                       for shape in ((m,k),(k,n))]
@@ -334,8 +344,7 @@ class TestXDNABF16(unittest.TestCase):
       self.assertEqual(bytes(b_store),b_bytes)
       self.assertEqual(bytes(c_store)[:7],b'\xa5'*7)
       self.assertEqual(bytes(c_store)[-9:],b'\xa5'*9)
-      self.assertEqual(submissions[2*iteration]+submissions[2*iteration+1],expected_headers+[(0,0,0,0)]*2)
-    self.assertEqual(len(submissions),4)
+      self.assertEqual(submissions[iteration*len(expected_batches):],expected_batches)
 
   def test_bf16_gemm_rejects_unsigned_storage_signatures(self):
     with Context(DEV='CPU'):

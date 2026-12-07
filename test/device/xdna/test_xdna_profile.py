@@ -95,7 +95,7 @@ class TestXDNAProfile(unittest.TestCase):
 
   def test_gemm_input_dtypes_count_owner_calls_and_failures_per_phase(self):
     fp32,bf16 = self.program('gemm'),self.program('gemm')
-    bf16.meta['gemm']['input_dtype'] = 'bfloat16'
+    bf16.meta['gemm'].update(input_dtype='bfloat16',compute_tiles=2)
     observed = []
     error = RuntimeError('BF16 dispatch failed')
     def call(program,fail=False):
@@ -119,9 +119,11 @@ class TestXDNAProfile(unittest.TestCase):
     self.assertIs(profile.report['metadata'],metadata)
     prefill,decode = report['phases']
     self.assertEqual(prefill['gemm_input_dtypes'],{'float32':1,'bfloat16':3})
+    self.assertEqual(prefill['gemm_compute_tiles'],{'1':1,'2':3})
     self.assertEqual(prefill['categories']['gemm']['calls'],4)
     self.assertEqual(prefill['categories']['gemm']['failures'],1)
     self.assertEqual(decode['gemm_input_dtypes'],{'bfloat16':1})
+    self.assertEqual(decode['gemm_compute_tiles'],{'2':1})
     self.assertEqual(decode['categories']['gemm']['calls'],1)
     self.assertEqual(len(observed),7)
     self.assertEqual(sum(owner != threading.get_ident() for _,owner in observed),1)

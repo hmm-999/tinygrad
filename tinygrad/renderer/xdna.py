@@ -98,43 +98,50 @@ def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, in
     else: hi = mid-1
   return r, trips, lo, windows
 
-def tile_program(size:int, batch:int=1, output_size:int|None=None) -> str:
+def tile_program(size:int, batch:int=1, output_size:int|None=None, compute_tiles:int=1) -> str:
   if output_size is None: output_size = size
   if any(type(s) is not int or not 0 < s <= MAX_PACKET_BYTES or s % 64 for s in (size,output_size)):
     raise ValueError("invalid XDNA packet size")
   if type(batch) is not int or not 1 <= batch <= MAX_GEMM_BATCH: raise ValueError("invalid XDNA packet batch")
   in_ty,out_ty = f'memref<{size}xi8>',f'memref<{output_size}xi8>'
   in_batch_ty,out_batch_ty = f'memref<{size*batch}xi8>',f'memref<{output_size*batch}xi8>'
-  return f'''module {{
-  aie.device(npu2_1col) {{
-    %shim = aie.tile(0, 0)
-    %tile = aie.tile(0, 2)
-    aie.objectfifo @input(%shim, {{%tile}}, 1 : i32) : !aie.objectfifo<{in_ty}>
-    aie.objectfifo @output(%tile, {{%shim}}, 1 : i32) : !aie.objectfifo<{out_ty}>
-    func.func private @tinygrad_kernel({in_ty}, {out_ty}) attributes {{link_with = "kernel.o"}}
-    aie.core(%tile) {{
+  if type(compute_tiles) is not int or compute_tiles not in (1,2) or batch%compute_tiles:
+    raise ValueError("invalid XDNA compute tile count for batch")
+  per_tile = batch//compute_tiles
+  cores,transfers,waits = [],[],[]
+  # Preserve the original single-tile input descriptor. An output completion
+  # on each tile implies that the tile has consumed its input.
+  input_token = ', issue_token = true' if compute_tiles == 1 else ''
+  for lane in range(compute_tiles):
+    cores.append(f'''    %tile{lane} = aie.tile(0, {2+lane})
+    aie.objectfifo @input{lane}(%shim, {{%tile{lane}}}, 1 : i32) : !aie.objectfifo<{in_ty}>
+    aie.objectfifo @output{lane}(%tile{lane}, {{%shim}}, 1 : i32) : !aie.objectfifo<{out_ty}>
+    aie.core(%tile{lane}) {{
       %c0 = arith.constant 0 : index
       %c1 = arith.constant 1 : index
       %end = arith.constant 9223372036854775807 : index
       scf.for %iteration = %c0 to %end step %c1 {{
-        %in = aie.objectfifo.acquire @input(Consume, 1) : {in_ty}
-        %out = aie.objectfifo.acquire @output(Produce, 1) : {out_ty}
+        %in = aie.objectfifo.acquire @input{lane}(Consume, 1) : {in_ty}
+        %out = aie.objectfifo.acquire @output{lane}(Produce, 1) : {out_ty}
         func.call @tinygrad_kernel(%in, %out) : ({in_ty}, {out_ty}) -> ()
-        aie.objectfifo.release @input(Consume, 1)
-        aie.objectfifo.release @output(Produce, 1)
+        aie.objectfifo.release @input{lane}(Consume, 1)
+        aie.objectfifo.release @output{lane}(Produce, 1)
       }}
       aie.end
-    }} {{stack_size = 8192 : i32}}
+    }} {{stack_size = 8192 : i32}}''')
+    transfers.append(f'''      aiex.npu.dma_memcpy_nd(%out[0,0,0,{lane*per_tile*output_size}][1,1,1,{per_tile*output_size}][0,0,0,1])
+        {{metadata = @output{lane}, id = {2*lane+1} : i64}} : {out_batch_ty}
+      aiex.npu.dma_memcpy_nd(%in[0,0,0,{lane*per_tile*size}][1,1,1,{per_tile*size}][0,0,0,1])
+        {{metadata = @input{lane}, id = {2*lane} : i64{input_token}}} : {in_batch_ty}''')
+    waits.append(f'      aiex.npu.dma_wait {{symbol = @output{lane}}}')
+  core_program,dma_program = '\n'.join(cores),'\n'.join(transfers+waits)
+  return f'''module {{
+  aie.device(npu2_1col) {{
+    %shim = aie.tile(0, 0)
+    func.func private @tinygrad_kernel({in_ty}, {out_ty}) attributes {{link_with = "kernel.o"}}
+{core_program}
     aie.runtime_sequence(%in : {in_batch_ty}, %out : {out_batch_ty}) {{
-      %c0 = arith.constant 0 : i64
-      %c1 = arith.constant 1 : i64
-      %size = arith.constant {size*batch} : i64
-      %out_size = arith.constant {output_size*batch} : i64
-      aiex.npu.dma_memcpy_nd(%out[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%out_size][%c0,%c0,%c0,%c1])
-        {{metadata = @output, id = 1 : i64}} : {out_batch_ty}
-      aiex.npu.dma_memcpy_nd(%in[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%size][%c0,%c0,%c0,%c1])
-        {{metadata = @input, id = 0 : i64, issue_token = true}} : {in_batch_ty}
-      aiex.npu.dma_wait {{symbol = @output}}
+{dma_program}
     }}
   }}
 }}'''
@@ -153,7 +160,8 @@ class XDNACompiler(Compiler):
       cxx = spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
-      (root/'design.mlir').write_text(tile_program(spec['size'],spec.get('batch',1),spec.get('output_size')))
+      (root/'design.mlir').write_text(tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),
+                                                  spec.get('gemm',{}).get('compute_tiles',1)))
       commands = [
         [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',
          '-fno-math-errno', '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', filename, '-o', 'kernel.o'],

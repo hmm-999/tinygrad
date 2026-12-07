@@ -6,8 +6,9 @@ mapping. It does not load XRT, HRX, or FastFlowLM. The host still runs tinygrad'
 scheduler, compilation, staging copies, and command submission.
 
 This backend is experimental. It implements a general UOp renderer, compiler,
-allocator, device, synchronous program execution, and TinyJit replay. It currently
-uses one compute tile and has conservative memory and operation limits. It can
+allocator, device, synchronous program execution, and TinyJit replay. Eligible
+BF16 matrix projections use two compute tiles in one column. Other kernels use
+one tile. The backend can
 run the complete pretrained SmolLM2-135M-Instruct model with a short context,
 including embedding lookup, all 30 transformer layers, and the vocabulary head.
 This is a correctness milestone; scalar execution and synchronous staging remain
@@ -82,7 +83,7 @@ CPU. NumPy is used by the validation tests, not by the runtime.
    handles operations such as exp, log, and square root. Small C helpers cover
    truncation and float-to-64-bit-integer conversion missing from Peano's target.
 2. Peano compiles that C to a tile object file. MLIR-AIE compiles an object-FIFO
-   design connecting one shim tile to one compute tile. It emits a **PDI** and
+   design connecting one shim tile to one or two compute tiles. It emits a **PDI** and
    **instruction stream** directly; no xclbin parsing or XRT packaging is needed.
 3. [The device integration](../../tinygrad/runtime/ops_xdna.py) validates the
    executable metadata and argument signature, stages input bytes into a packet,
@@ -176,9 +177,10 @@ results are checked with tolerances against independent references.
   and an explicit **8 KiB stack** occupy tile data memory. Compiler stack reports
   conservatively bound generated frames, with 1 KiB reserved for support code.
   The linker also checks tile program-memory capacity.
-- GEMM and window kernels submit up to **16 packets per driver command**, with separate **256 KiB**
-  input/output host BOs. The tile consumes one packet at a time, so tile SRAM use
-  does not grow. Unbatched kernels retain their smaller BOs and cache-sync footprint.
+- GEMM and window kernels submit up to **16 packets per driver command**, with
+  separate input/output host BOs of up to **256 KiB** each. Compact BF16 outputs
+  use the existing 16 KiB output BO. Each active tile consumes one packet at a
+  time. Unbatched kernels retain their smaller BOs and cache-sync footprint.
   Packet sizing covers both input storage and the complete output tile. Small-K
   matrices can have a larger output than input; `[5,2] @ [2,2000]` is a regression
   case for this bound.
@@ -561,13 +563,12 @@ execute the layers as a run list when preemption is disabled. Its
 [developer kit](https://github.com/ROCm/FastFlowLM/tree/f2122e352775a3f995d644dcac3e6fc028586bcf/flm-dev-kit)
 also contains model-specific kernels and a Q4NX weight-layout converter.
 
-Those are useful architectural references. This tinygrad change implements
-bounded staging for the existing tensor operations; it still materializes
-attention intermediates and uses one compute tile with synchronous submission.
-GEMM/window packet batching, bulk host copies, and guarded vector products for
-BF16 GEMMs are implemented. Fused online attention, direct strided DMA, native
-matrix instructions, and work across multiple tiles remain separate performance
-work. The emulated FP32 vector GEMM candidate is diagnostic only, with the
+The tinygrad backend stages bounded tensor regions and materializes attention
+intermediates. Its BF16 GEMMs can run on two compute tiles concurrently with
+one synchronous host submission per packet batch. GEMM/window batching, bulk
+host copies, and guarded BF16 vector products are implemented. Fused online
+attention, direct strided DMA, and native matrix instructions remain separate
+performance work. The emulated FP32 vector GEMM candidate is diagnostic only, with the
 accuracy limits documented below. No FastFlowLM, XRT, or HRX library is linked
 into this runtime.
 
@@ -576,8 +577,7 @@ code for fixed compute processors plus stream-switch configuration; its control
 instructions arrange data movement. Compiling it does not synthesize new FPGA
 logic or require turning the NPU into a GPU. A more capable tinygrad compiler can
 generate fused programs distributed across tiles and submit them through the
-same raw driver interface. The current one-tile implementation is a starting
-point for that scheduling work.
+same raw driver interface.
 
 There are also different kinds of caching. The compiler's artifact cache avoids
 recompilation, the hardware-context cache avoids repeated setup, and the model's
@@ -662,7 +662,7 @@ absolute logit difference was 0.000103.
 These are one profiled model run per device, with five successive decode positions,
 not five independent model runs. Replay medians correspond to about 69.85 and
 0.0471 tokens/s on this short workload. Timings include host execution, staging,
-synchronization, readback, and profiler overhead. The current XDNA implementation
+synchronization, readback, and profiler overhead. The FP32 XDNA implementation
 uses one compute tile and thousands of submissions per token; this compares
 existing backends, not peak silicon capabilities or FastFlowLM. GPU backend and
 driver code were left unchanged. The single-term BF16 full-model failures described above
@@ -700,7 +700,7 @@ Variable graph preparation and compilation costs affect the overall prefill.
 nix develop -c python -m examples.xdna_llm --device XDNA --model /tmp/smollm2-135m-instruct \
   --linear-dtype bfloat16-residual --tokens 8 --max-context 1024 --kv-dtype float32 --verify \
   --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
-  --profile /tmp/xdna-compact-staging-npu.json
+  --profile /tmp/xdna-two-tile-model.json
 ```
 
 The matching matrix runs used seed 42, three synchronized warmups and five timed
@@ -745,6 +745,53 @@ Gather took under 0.01 s in each phase. GEMM accounts for about 95% of prefill
 and 69% of replay. Replay uses 4,194 matrix submissions and 17,760 windowed
 submissions. These measurements precede window batching below. Faster matrix
 arithmetic and fewer window submissions address separate parts of the cost.
+
+### Two compute tiles per BF16 projection
+
+For a BF16 projection with a 192-deep K tile and an output width divisible by
+64, the compiler gives adjacent 32-column blocks to compute rows 2 and 3 of
+the same column. Each core runs the same arithmetic kernel with its own local
+accumulator. A result stays on its assigned core through the entire reduction,
+including across submissions.
+
+Each core has its own input and output FIFO. A 16-packet driver submission
+gives eight contiguous slots to each core, with distinct DMA descriptors for
+the four streams. The control program waits for both output transfers before
+the host reads back scores. The existing raw driver interface and one-column
+context handle this layout. [MLIR-AIE DMA synchronization](https://github.com/Xilinx/mlir-aie/blob/main/programming_guide/section-2/section-2d/DMATasks.md)
+
+Run the model command above with a separate profile path for each layout.
+Set `XDNA_SINGLE_TILE=1` in the environment of a fresh Python process for the
+one-tile control. The default selects eligible two-tile kernels. In each
+profile phase, `gemm_compute_tiles` records how many matrix programs actually
+ran with each compiled tile count.
+
+On the 17-token comparison prompt, all 211 BF16 projections used the selected
+layout on every step. Both runs generated the same eight tokens and passed all
+49,152 logits at each step against CPU (`rtol=2e-4, atol=2e-4`). The largest
+absolute error in either run was 0.00004673.
+A second two-tile run used a 64-position cache and the five-token prompt
+`The capital of Japan is`. It generated ` Tokyo.` followed by two newline
+tokens. All four full-logit checks passed through JIT replay.
+
+| SmolLM2-135M, three-term BF16 | One compute tile | Two compute tiles |
+| --- | ---: | ---: |
+| Prefill wall time | 73.13 s | 53.75 s |
+| Warm decode, median of five replays | 10.14 s/token | 8.16 s/token |
+| Warm decode range | 10.05–10.36 s/token | 7.65–8.73 s/token |
+| Matrix program time per warm replay, median | 5.04 s | 3.44 s |
+| Matrix driver submissions per decode token | 1,458 | 1,458 |
+
+This comparison used one profiled run per layout on the same checkout. Prefill
+includes any compilation required by that run. Median decode throughput rose
+from 0.099 to 0.123 tokens/s. In the two-tile median replay, windowed programs
+took 2.23 s and generic programs took 1.87 s.
+
+In a separate alternating NPU comparison, the three-row, 576-to-49,152
+vocabulary projection took 1.013 s on one tile and 0.644 s on two (medians
+of five samples each). Both used the same 4,608 packets. Outputs matched
+bit-for-bit across layouts and passed the NumPy comparison, including after
+replacing both activations and weights.
 
 ### Batching independent windows
 
@@ -1122,8 +1169,8 @@ timeout does not establish correctness. Use the existing
 1. Validate longer populated pretrained sequences and chat templates beyond the
    current prompt tests. Extend cache capacity beyond 1,024 positions once the
    remaining reduction windows and memory costs are bounded.
-2. Map work to multiple compute tiles and use AIE vector/matrix instructions,
-   especially bfloat16 and quantized integer accumulation.
+2. Extend two-tile BF16 projections across more of the array and use native
+   matrix instructions for BF16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while
    computing; reduce host packet copies.
 4. Tune bounded configuration reuse and pipeline command submission while tracking

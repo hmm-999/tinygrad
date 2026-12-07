@@ -1,7 +1,7 @@
 """Recognize typed matmuls with float32 accumulation and bounded streaming tiles."""
 import itertools, json
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, prod, round_up
+from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 MAX_GEMM_BATCH = 16
@@ -26,7 +26,7 @@ def validate_gemm(meta):
   if set(meta)-{'output_size'} != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
-  if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype','tile_k'} != {'shape','roles','strides','bases'}:
+  if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype','tile_k','compute_tiles'} != {'shape','roles','strides','bases'}:
     raise ValueError('invalid GEMM plan')
   input_itemsize = gemm_input_itemsize(g)
   def integers(v, length, low=0):
@@ -38,6 +38,8 @@ def validate_gemm(meta):
     raise ValueError('invalid GEMM packet size')
   if 'output_size' in meta and (input_itemsize != 2 or type(meta['output_size']) is not int or meta['output_size'] != gemm_output_size(g['shape'])):
     raise ValueError('invalid GEMM output packet size')
+  if 'compute_tiles' in g and (type(g['compute_tiles']) is not int or g['compute_tiles'] != 2 or 'output_size' not in meta or meta['batch']%2):
+    raise ValueError('two-tile GEMM requires compact BF16 outputs and an even batch')
   if not isinstance(params,list) or len(params) != 3: raise ValueError('invalid GEMM parameters')
   a,b,c = g['roles']
   for i,p in enumerate(params):
@@ -60,7 +62,9 @@ def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],
 def gemm_packet_count(g):
   tm,tn,tk,*_ = gemm_layout(g['shape'],gemm_input_itemsize(g),g.get('tile_k',64))
   axes = reduction_axes(g)
-  return ceildiv(g['shape'][0],tm)*ceildiv(g['shape'][1],tn)*prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
+  # An unpaired final column block occupies an idle slot on the other core.
+  columns = round_up(ceildiv(g['shape'][1],tn),g.get('compute_tiles',1))
+  return ceildiv(g['shape'][0],tm)*columns*prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
 
 def reduction_tiles(g, tk):
   axes = reduction_axes(g)
@@ -149,6 +153,8 @@ def match_gemm(uops:list[UOp]):
         if tile_k != 64:
           meta['gemm']['tile_k'] = tile_k
           meta['output_size'] = gemm_output_size((m,n,k))
+          # Each pair of complete 32-column blocks can accumulate independently.
+          if n%64 == 0 and not getenv('XDNA_SINGLE_TILE',0): meta['gemm']['compute_tiles'] = 2
         validate_gemm(meta)
         return meta
   except (NotImplementedError,ValueError): return None

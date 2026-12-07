@@ -1,4 +1,5 @@
 import copy, ctypes, json, os, pathlib, shutil, struct, subprocess, tempfile, unittest
+from unittest.mock import patch
 import numpy as np
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer.xdna_gemm import bf16_native_guard_source, gemm_input_itemsize, gemm_layout, gemm_output_size, gemm_packet_count
@@ -77,6 +78,7 @@ class TestXDNABF16Gemm(unittest.TestCase):
           validate_gemm(meta)
     split = match_gemm(bf16_matrix_uops(5,67,135,transpose_b=True,split_k=27))
     self.assertEqual(gemm_packet_count(split['gemm']),30)
+    self.assertEqual(gemm_packet_count({**split['gemm'],'compute_tiles':2}),40)
     self.assertEqual(split['gemm']['k_axes'],[[5,135,27],[27,1,1]])
 
   def test_decode_tiles_keep_legacy_packets_compatible(self):
@@ -86,6 +88,12 @@ class TestXDNABF16Gemm(unittest.TestCase):
     self.assertEqual(gemm_packet_count(g),144)
     self.assertLessEqual(meta['size'],16384)
     self.assertEqual(meta['output_size'],256)
+    self.assertEqual(g['compute_tiles'],2)
+    for bad in (True,1,3,2.0):
+      with self.subTest(tiles=bad), self.assertRaises(ValueError): validate_gemm({**meta,'gemm':{**g,'compute_tiles':bad}})
+    with self.assertRaises(ValueError): validate_gemm({**meta,'batch':3})
+    with self.assertRaises(ValueError): validate_gemm({k:v for k,v in meta.items() if k != 'output_size'})
+    del g['compute_tiles']
     for size in (True,0,64,257,meta['size']):
       with self.subTest(output_size=size), self.assertRaises(ValueError): validate_gemm({**meta,'output_size':size})
     del meta['output_size']
@@ -99,6 +107,11 @@ class TestXDNABF16Gemm(unittest.TestCase):
       g['tile_k'] = depth
       with self.assertRaises(ValueError): validate_gemm(meta)
     self.assertEqual(match_gemm(bf16_matrix_uops(51,1536,576))['gemm']['tile_k'],192)
+    self.assertNotIn('compute_tiles',match_gemm(bf16_matrix_uops(3,97,576))['gemm'])
+    with patch('tinygrad.renderer.xdna_gemm.getenv',return_value=1):
+      single = match_gemm(bf16_matrix_uops(2,1536,576))
+    self.assertEqual(single['gemm']['tile_k'],192)
+    self.assertNotIn('compute_tiles',single['gemm'])
     for m,k,split in ((2,577,0),(2,576,64)):
       self.assertNotIn('tile_k',match_gemm(bf16_matrix_uops(m,64,k,split_k=split))['gemm'])
 

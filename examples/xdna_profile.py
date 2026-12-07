@@ -4,8 +4,8 @@ raw_run_s includes buffer synchronization, submission, and waiting; it is not
 device-only kernel time. other_program_s includes packing, copies, checks, and
 Python control flow. other_inference_s includes graph preparation, compilation,
 and work outside XDNAProgram. All measurements include profiler overhead.
-gemm_input_dtypes counts observed GEMM invocations by compiled input dtype,
-including failed invocations, on the phase's owner thread.
+gemm_input_dtypes and gemm_compute_tiles count observed GEMM invocations by
+compiled input dtype and tile count, including failures on the phase's owner thread.
 Other devices retain whole-phase timing/validation only; the XDNA categories
 remain empty and do not describe GPU kernel or dispatch time.
 """
@@ -47,6 +47,7 @@ class XDNAProfile:
     self.active = True
     owner,current = threading.get_ident(),None
     gemm_input_dtypes:dict[str,int] = {}
+    gemm_compute_tiles:dict[str,int] = {}
     phase = {'name':name, **metadata, 'status':'ok', 'validation':{'status':'not_checked'}, 'categories':{
       category:{'calls':0,'failures':0,'wall_s':0.0,'raw_load_calls':0,'raw_load_s':0.0,'raw_run_calls':0,'raw_run_s':0.0}
       for category in CATEGORIES}}
@@ -67,7 +68,10 @@ class XDNAProfile:
       finally:
         current['wall_s'] += time.perf_counter()-start
         current['calls'] += 1
-        if input_dtype is not None: gemm_input_dtypes[input_dtype] = gemm_input_dtypes.get(input_dtype,0)+1
+        if input_dtype is not None:
+          gemm_input_dtypes[input_dtype] = gemm_input_dtypes.get(input_dtype,0)+1
+          tiles = str(program.meta['gemm'].get('compute_tiles',1))
+          gemm_compute_tiles[tiles] = gemm_compute_tiles.get(tiles,0)+1
         current = previous
 
     def raw_call(original, prefix):
@@ -96,7 +100,7 @@ class XDNAProfile:
       self.active = False
       # Keep the measurements from a failed invocation, after restoring every hook.
       if 'wall_s' in phase:
-        if gemm_input_dtypes: phase['gemm_input_dtypes'] = gemm_input_dtypes
+        if gemm_input_dtypes: phase.update(gemm_input_dtypes=gemm_input_dtypes,gemm_compute_tiles=gemm_compute_tiles)
         for category in phase['categories'].values():
           category['other_program_s'] = category['wall_s']-category['raw_load_s']-category['raw_run_s']
         phase['program_wall_s'] = sum(category['wall_s'] for category in phase['categories'].values())

@@ -184,6 +184,18 @@ class TestXDNACompilerContract(unittest.TestCase):
     self.assertIn('stack_size = 8192', tile_program(64))
     for batch in (0,17,True):
       with self.assertRaises(ValueError): tile_program(64,batch)
+    for batch,tiles in ((1,2),(3,2),(16,3),(16,False)):
+      with self.assertRaises(ValueError): tile_program(64,batch,compute_tiles=tiles)
+
+  def test_two_tile_dma_extents_and_completion(self):
+    mlir = tile_program(13504,16,384,2)
+    self.assertEqual(mlir.count('aie.core('),2)
+    self.assertIn('%in[0,0,0,0][1,1,1,108032]',mlir)
+    self.assertIn('%in[0,0,0,108032][1,1,1,108032]',mlir)
+    self.assertIn('%out[0,0,0,0][1,1,1,3072]',mlir)
+    self.assertIn('%out[0,0,0,3072][1,1,1,3072]',mlir)
+    for lane in (0,1):
+      self.assertGreater(mlir.index(f'aiex.npu.dma_wait {{symbol = @output{lane}}}'),mlir.rindex('aiex.npu.dma_memcpy_nd'))
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
@@ -196,15 +208,16 @@ class TestXDNAHardware(unittest.TestCase):
     from tinygrad.renderer.xdna import XDNACompiler
     from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm
     from tinygrad.runtime.ops_xdna import XDNAProgram
-    m,k,n = 3,576,67
+    m,k,n = 5,576,195  # partial M/N tiles and reductions spanning two DMA submissions
     dev,compiler = Device['XDNA'],XDNACompiler()
     programs = []
-    for native,compact in ((False,False),(True,False),(True,True)):
+    for native,compact,tiles in ((False,False,1),(True,False,1),(True,True,1),(True,True,2)):
       meta = metadata(m,k,n)
       if native:
         meta['gemm']['tile_k'] = 192
         meta['size'] = gemm_layout((m,n,k),2,192)[-1]
       if compact: meta['output_size'] = gemm_output_size((m,n,k))
+      if tiles == 2: meta['gemm']['compute_tiles'] = tiles
       lib = compiler.compile_cached(render_gemm(meta,native_bf16=native))
       programs.append(XDNAProgram(dev,TinyELF(lib,'deep_tile',Target('XDNA'),signature(meta))))
     rng = np.random.default_rng(314)
@@ -213,6 +226,7 @@ class TestXDNAHardware(unittest.TestCase):
       if exceptional:
         a[1,143:148] = [0,0x8000,1,0x2000,0x5f80]
         b[3:8,150] = [0x7f80,0xff80,0x7fc1,0x8001,0]
+        b[35:40,230] = [0,0xff80,0x7f80,0x5f80,0x7fc1]
       results = []
       for program in programs:
         output = np.full(m*n+2,1234.5,np.float32)
