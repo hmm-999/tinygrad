@@ -1,4 +1,4 @@
-import ctypes as ct, errno, json, os, pathlib, shutil, struct, subprocess, tempfile, threading, unittest
+import ctypes as ct, errno, json, os, pathlib, shutil, struct, subprocess, sys, tempfile, threading, unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from tinygrad.dtype import dtypes, AddrSpace
@@ -215,6 +215,34 @@ class TestXDNAHardware(unittest.TestCase):
     np.testing.assert_allclose(v.numpy(),a+1,rtol=1e-5)
     # Run the same matrix shape after many unrelated kernels to check reconfiguration.
     np.testing.assert_allclose((tensor(a+1)@tensor(b)).numpy(),(a+1)@b,rtol=2e-4,atol=2e-5)
+    # Stream model-sized projections and uneven tails through bounded packets.
+    from tinygrad.device import Device
+    raw = Device['XDNA'].raw
+    for m,k,n,at,bt in [(1,576,1536,False,False),(16,576,1536,False,False),
+                         (5,129,67,False,True),(5,129,67,True,False),(5,129,67,True,True)]:
+      with self.subTest(shape=(m,k,n),transpose=(at,bt)):
+        a,b = rng.normal(size=(m,k)).astype(np.float32),rng.normal(size=(k,n)).astype(np.float32)
+        ta = (tensor(a.T.copy()).T if at else tensor(a)).realize()
+        tb = (tensor(b.T.copy()).T if bt else tensor(b)).realize()
+        with patch.object(raw,'run',wraps=raw.run) as run:
+          actual = (ta@tb).numpy()
+        self.assertEqual(run.call_count,((m+3)//4)*((n+31)//32)*((k+63)//64))
+        np.testing.assert_allclose(actual,a@b,rtol=3e-4,atol=2e-4)
+    @TinyJit
+    def mm(a,b): return (a@b).realize()
+    for i in range(4):
+      a,b = rng.normal(size=(5,129)).astype(np.float32),rng.normal(size=(129,67)).astype(np.float32)
+      np.testing.assert_allclose(mm(tensor(a),tensor(b)).numpy(),a@b,rtol=3e-4,atol=2e-4)
+      # Force another PDI before replay; each output tile must reset its partial sum.
+      np.testing.assert_allclose((tensor(a)+i).numpy(),a+i,rtol=1e-5,atol=1e-6)
+    # CPU-origin buffers map into XDNA and outlive driver teardown during GC.
+    # A separate process detects dangling timeline mappings at interpreter exit.
+    result = subprocess.run([sys.executable,'-c',
+      'import numpy as np; from tinygrad import Tensor; '
+      'a=Tensor(np.ones((1,129),np.float32)); b=Tensor(np.ones((129,67),np.float32)); '
+      'np.testing.assert_array_equal((a@b).numpy(),np.full((1,67),129,np.float32))'],
+      env={**os.environ,'DEV':'XDNA','PYTHONFAULTHANDLER':'1'},capture_output=True,text=True,timeout=60)
+    self.assertEqual(result.returncode,0,result.stdout+result.stderr)
     maps = pathlib.Path('/proc/self/maps').read_text().lower()
     self.assertNotIn('libxrt', maps)
     self.assertNotIn('libhrx', maps)

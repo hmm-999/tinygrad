@@ -1,0 +1,120 @@
+"""Recognize scalar float32 matmuls and generate a bounded streaming tile kernel."""
+import itertools, json
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import round_up
+from tinygrad.uop.ops import Ops, UOp
+
+def gemm_layout(shape):
+  m, n, k = shape
+  tm, tn, tk = min(4,m), min(32,n), min(64,k)
+  aoff = 64
+  boff = round_up(aoff+tm*tk*4,64)
+  return tm, tn, tk, aoff, boff, round_up(boff+tk*tn*4,64)
+
+def validate_gemm(meta):
+  if set(meta) != {'gemm','params','size'}: raise ValueError('invalid XDNA GEMM metadata')
+  g, params = meta['gemm'], meta['params']
+  if not isinstance(g,dict) or set(g) != {'shape','roles','strides','bases'}: raise ValueError('invalid GEMM plan')
+  def integers(v, length, low=0):
+    return isinstance(v,list) and len(v) == length and all(type(x) is int and low <= x < 2**31 for x in v)
+  if not integers(g['shape'],3,1) or not integers(g['roles'],3) or set(g['roles']) != {0,1,2}: raise ValueError('invalid GEMM dimensions')
+  if not integers(g['bases'],2) or not isinstance(g['strides'],list) or len(g['strides']) != 2 or \
+      not all(integers(s,2) for s in g['strides']): raise ValueError('invalid GEMM strides')
+  if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'])[-1]: raise ValueError('invalid GEMM packet size')
+  if not isinstance(params,list) or len(params) != 3: raise ValueError('invalid GEMM parameters')
+  a,b,c = g['roles']
+  for i,p in enumerate(params):
+    if not isinstance(p,dict) or set(p) != {'buffer_size','scalar','write'}: raise ValueError('invalid GEMM parameter')
+    if type(p['buffer_size']) is not int or p['buffer_size'] <= 0 or p['buffer_size']%4: raise ValueError('invalid GEMM storage size')
+    if p['scalar'] is not False or p['write'] is not (i == c): raise ValueError('invalid GEMM argument flags')
+  m,n,k = g['shape']
+  if params[c]['buffer_size'] != m*n*4: raise ValueError('invalid GEMM output size')
+  for role,shape,base,strides in zip((a,b),((m,k),(k,n)),g['bases'],g['strides']):
+    if (base+sum((d-1)*s for d,s in zip(shape,strides))+1)*4 > params[role]['buffer_size']: raise ValueError('GEMM access outside buffer')
+
+def match_gemm(uops:list[UOp]):
+  # Import here to keep the generic renderer independent of this specialization.
+  from tinygrad.renderer.xdna import affine_stride
+  params = [u for u in uops if u.op is Ops.PARAM]
+  buffers = [u for u in uops if u.op is Ops.BUFFER]
+  ranges = [u for u in uops if u.op is Ops.RANGE]
+  stores = [u for u in uops if u.op is Ops.STORE]
+  loads = [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.GLOBAL]
+  if len(params) != 3 or len(buffers) != 1 or len(ranges) not in (2,3) or len(stores) != 3 or len(loads) != 2: return None
+  if any(p.addrspace != AddrSpace.GLOBAL or p.dtype != dtypes.float32 for p in params): return None
+  acc = buffers[0]
+  if acc.dtype != dtypes.float32 or acc.addrspace != AddrSpace.REG or acc.max_numel() != 1: return None
+  if any(u.op in (Ops.IF,Ops.BACKEDGE,Ops.CALL,Ops.BARRIER,Ops.SPECIAL) for u in uops): return None
+  if any(r.dtype != dtypes.int32 or r.src[0].vmin != r.src[0].vmax or not 1 < r.src[0].vmax < 2**31 for r in ranges): return None
+  def index(u, buf):
+    u = u.without_after
+    return u.op is Ops.INDEX and u.src[0].without_after is buf
+  def acc_index(u): return index(u,acc) and u.without_after.src[1].vmin == u.without_after.src[1].vmax == 0
+  def acc_load(u): return u.op is Ops.LOAD and len(u.src) == 1 and acc_index(u.src[0])
+  init, update, output = stores
+  if not acc_index(init.src[0]) or init.src[1].vmin != 0 or init.src[1].vmax != 0 or not acc_index(update.src[0]): return None
+  value = update.src[1]
+  if value.op is not Ops.ADD: return None
+  pair = next(((l,p) for l,p in (value.src,value.src[::-1]) if acc_load(l) and p.op is Ops.MUL),None)
+  if pair is None or set(pair[1].src) != set(loads) or not acc_load(output.src[1]): return None
+  read = pair[0]
+  if [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.REG] != [read,output.src[1]]: return None
+  if any(len(l.src) != 1 or l.src[0].op is not Ops.INDEX or l.src[0].src[0] not in params for l in loads): return None
+  if output.src[0].op is not Ops.INDEX or (c:=output.src[0].src[0]) not in params: return None
+  if c in (l.src[0].src[0] for l in loads): return None
+  # Check the lexical loop structure, including accumulator reset and final store.
+  stack = []
+  for u in uops:
+    if u.op is Ops.RANGE: stack.append(u)
+    if u is init or u is output or u is output.src[1]:
+      if stack != ranges[:-1]: return None
+    if (u is update or u is read) and stack != ranges: return None
+    if u.op is Ops.END:
+      if len(u.src) != 2 or not stack or stack.pop() is not u.src[1]: return None
+  if stack: return None
+  red, outers = ranges[-1], ranges[:-1]
+  bounds = {r:int(r.src[0].vmax) for r in ranges}
+  def affine(idx):
+    coeffs = {r:affine_stride(idx,r) for r in ranges}
+    zero = idx.substitute({r:r.const_like(0) for r in ranges},walk=True).simplify()
+    if zero.vmin != zero.vmax or zero.vmin < 0 or any(s < 0 for s in coeffs.values()): raise ValueError('non-affine GEMM index')
+    return int(zero.vmin), coeffs
+  try:
+    cbase, cs = affine(output.src[0].src[1])
+    for la,lb in itertools.permutations(loads):
+      a,b = la.src[0].src[0],lb.src[0].src[0]
+      if a is b: continue
+      abase, ass = affine(la.src[0].src[1])
+      bbase, bs = affine(lb.src[0].src[1])
+      for mr,nr in ([(outers[0],outers[1]),(outers[1],outers[0])] if len(outers) == 2 else [(None,outers[0]),(outers[0],None)]):
+        m,n,k = bounds[mr] if mr is not None else 1,bounds[nr] if nr is not None else 1,bounds[red]
+        if cbase or cs[red] or (mr is not None and cs[mr] != n) or (nr is not None and cs[nr] != 1): continue
+        if (nr is not None and ass[nr]) or (mr is not None and bs[mr]): continue
+        meta = {'gemm':{'shape':[m,n,k], 'roles':[params.index(p) for p in (a,b,c)],
+                        'strides':[[ass.get(mr,0),ass[red]],[bs[red],bs.get(nr,0)]], 'bases':[abase,bbase]},
+                'params':[{'buffer_size':p.max_numel()*4,'scalar':False,'write':p is c} for p in params],
+                'size':gemm_layout((m,n,k))[-1]}
+        validate_gemm(meta)
+        return meta
+  except (NotImplementedError,ValueError): return None
+  return None
+
+def render_gemm(meta) -> str:
+  tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'])
+  # Partial sums live on the NPU across submissions. Each output tile starts
+  # with reset=1, including JIT replay and re-entry after context replacement.
+  source = f'''static float accumulator[{tm*tn}] __attribute__((aligned(32)));
+void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
+  const unsigned int *header = (const unsigned int*)in;
+  const float *a = (const float*)(in+{aoff}), *b = (const float*)(in+{boff});
+  if (header[3]) for (int i=0; i<{tm*tn}; i++) accumulator[i]=0.0f;
+  for (unsigned int k=0; k<header[2]; k++)
+    for (unsigned int m=0; m<header[0]; m++)
+      for (unsigned int n=0; n<header[1]; n++)
+        accumulator[m*{tn}+n] += a[m*{tk}+k]*b[k*{tn}+n];
+  for (unsigned int i=0; i<{size}; i++) out[i]=0;
+  for (unsigned int m=0; m<header[0]; m++)
+    for (unsigned int n=0; n<header[1]; n++) ((float*)out)[m*{tn}+n]=accumulator[m*{tn}+n];
+}}
+'''
+  return json.dumps({**meta,'source':source},sort_keys=True)

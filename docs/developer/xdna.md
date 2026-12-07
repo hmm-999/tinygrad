@@ -27,11 +27,18 @@ nix develop
 python -m examples.xdna --probe
 DEV=XDNA python -c 'from tinygrad import Tensor; print((Tensor([1, 2, 3])+7).numpy())'
 DEV=XDNA python -m examples.xdna --steps 200
+DEV=XDNA python -m examples.xdna --matmul
 ```
 
-The last command trains a small two-layer network on XOR. It exercises random
+The training command runs a small two-layer network on XOR. It exercises random
 initialization, matrix multiplication, tanh, gradients, parameter updates, and
 JIT replay. It downloads no model or dataset.
+
+`--matmul` checks streamed float32 projections of shape `[1,576] @ [576,1536]`
+and `[16,576] @ [576,1536]`, plus an uneven shape, against NumPy. These exercise
+the feed-forward dimensions of SmolLM2-135M without downloading its weights.
+Reported times cover warmed JIT replay, host staging, synchronization, and result
+readback; they are not token-generation speeds or NPU-only compute timings.
 
 `Tensor(..., device="XDNA")` selects the NPU explicitly. `XDNA:1` selects
 `/dev/accel/accel1`. The backend does not silently move unsupported kernels to the
@@ -94,7 +101,9 @@ a major optimization opportunity.
   failures propagate instead of being ignored.
 - **Lifetime:** dispatches finish before returning, device operations are
   serialized, and failed or timed-out commands invalidate their context. Cleanup
-  runs after tinygrad's final synchronization. Reusing an opened device after
+  runs after tinygrad's final synchronization. Host timeline storage uses ordinary
+  Python-owned memory so mapped-buffer destruction can inspect it after driver
+  teardown. Reusing an opened device after
   `fork` is rejected before acquiring an inherited lock.
 
 For a raw query without creating a tinygrad device:
@@ -115,8 +124,8 @@ requires a PDI and matching instruction stream, which the compiler produces.
 
 ## Current coverage and limits
 
-The hardware suite checks elementwise arithmetic, reductions, small matrix
-multiplication, softmax, square root, exp, slicing/padding, transpose, integer
+The hardware suite checks elementwise arithmetic, reductions, small and streamed
+matrix multiplication, softmax, square root, exp, slicing/padding, transpose, integer
 arithmetic, low-precision storage conversions, random bits, attention, gradients,
 assignment, context switching, and replay with changing inputs. Floating-point
 results are checked with tolerances against independent references.
@@ -131,8 +140,11 @@ results are checked with tolerances against independent references.
 - Larger kernels can split a provably independent outer loop with nonnegative
   affine memory indices. Tested examples include 100,003-element pointwise work
   and reductions over 2,003 rows. Masked tails preserve untouched output bytes.
-- General multidimensional tiling, long reductions, non-affine large gathers,
-  and large blocked matrix multiplication are unfinished. The conservative
+- Plain float32 matrix multiplication can stream both inputs and keep partial
+  sums on the tile across reduction chunks. Transposed input storage and uneven
+  tails are supported; batched matrices and fused epilogues are not yet recognized.
+- General multidimensional tiling, other long reductions, and non-affine large
+  gathers are unfinished. The conservative
   tiler raises `NotImplementedError` for these cases. An optimizer can flatten
   an otherwise simple matrix operation into a non-affine access pattern.
 - Float32 and integer arithmetic are supported within compiler/code-size limits.
@@ -146,14 +158,34 @@ results are checked with tolerances against independent references.
   and is not a device-cycle measurement. This implementation does not establish
   that the NPU is faster than the CPU or GPU for a workload.
 
+## How a large matrix fits
+
+[The matrix recognizer](../../tinygrad/renderer/xdna_gemm.py) accepts a specific
+loop pattern: zero an accumulator, sum products over K, then write one output
+element. It checks loop nesting, affine input strides, dense output indexing,
+and argument bounds. Other graphs continue through the general renderer.
+
+For `C[M,N] = A[M,K] @ B[K,N]`, the runtime packs at most `A[4,64]` and
+`B[64,32]` into each packet. Up to `4*32` float32 partial sums remain in the
+compute tile's memory. Every output tile starts with an explicit reset, including
+JIT replay and execution after replacing a hardware context. The host only copies
+storage bytes; the tile performs every multiply and add.
+
+For the one-token 576-to-1536 projection, the weights occupy 3,538,944 bytes but
+each packet occupies 8,512 bytes. That takes `48*9 = 432` synchronous submissions.
+The 16-token projection takes 1,728 submissions of 9,280 bytes. This removes a
+capacity limit; scalar arithmetic, repeated weight transfers, and submission
+overhead still limit speed. The implementation does not yet use the NPU's matrix
+instructions or other compute tiles.
+
 ## Validation and debugging
 
 ```sh
 # ABI/contract tests; hardware test skips unless explicitly enabled
-python -m pytest test/device/xdna/test_xdna.py -x -q -n12
+python -m pytest test/device/xdna -x -q -n12
 
 # Includes real hardware execution; one worker owns the hardware test suite
-RUN_XDNA=1 python -m pytest test/device/xdna/test_xdna.py -x -q -n12
+RUN_XDNA=1 python -m pytest test/device/xdna -x -q -n12
 python -m mypy tinygrad/
 python -m ruff check .
 
@@ -169,8 +201,9 @@ timeout does not establish correctness. Use the existing
 
 ## Work toward LLM-scale execution
 
-1. Generate blocked matrix multiplication and reduction kernels with reusable
-   input tiles and partial sums, including fused epilogues.
+1. Validate a complete small transformer block, including normalization, RoPE,
+   attention, and feed-forward projections. Extend matrix lowering for fused
+   epilogues and batches, and handle embedding gathers and KV-cache updates.
 2. Map work to multiple compute tiles and use AIE vector/matrix instructions,
    especially bfloat16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while

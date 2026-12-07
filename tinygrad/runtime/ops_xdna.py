@@ -5,7 +5,8 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
-from tinygrad.runtime.support.xdna import XDNA
+from tinygrad.renderer.xdna_gemm import gemm_layout, validate_gemm
+from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
 
 def unpack_kernel(lib:bytes):
@@ -13,6 +14,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'gemm' in meta:
+    validate_gemm(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if not isinstance(meta, dict) or set(meta) != {'size', 'params', 'tiles', 'tiled'}: raise ValueError("invalid XDNA metadata")
   if type(meta['size']) is not int or not 0 < meta['size'] <= MAX_PACKET_BYTES or meta['size']%64: raise ValueError("invalid packet size")
   if (type(meta['tiled']) is not bool or not isinstance(meta['tiles'], list) or len(meta['tiles']) != 2 or
@@ -49,7 +53,6 @@ class XDNAProgram(Program['XDNADevice']):
     with self.dev.raw.lock:
       self.dev.raw.load(self.pdi, self.instructions)
       inp, out = self.dev.packet_in, self.dev.packet_out
-      trips, chunk = self.meta['tiles']
       params = self.meta['params']
       # Staged copies cannot preserve dependencies between aliased parameter views.
       for i, (a, p) in enumerate(zip(args, params)):
@@ -57,6 +60,8 @@ class XDNAProgram(Program['XDNADevice']):
         for b, q in zip(args[i+1:], params[i+1:]):
           if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
+      if 'gemm' in self.meta: return self._gemm(args,wait,timeout)
+      trips, chunk = self.meta['tiles']
       elapsed = 0.0
       for tile_start in range(0, trips, chunk):
         packet = bytearray(self.meta['size'])
@@ -82,10 +87,51 @@ class XDNAProgram(Program['XDNADevice']):
         for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
       return elapsed if wait else None
 
+  def _gemm(self, args, wait, timeout):
+    g = self.meta['gemm']
+    m,n,k = g['shape']
+    tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'])
+    a,b,c = (args[i] for i in g['roles'])
+    (am,ak),(bk,bn) = g['strides']
+    abase,bbase = g['bases']
+    elapsed = 0.0
+    for row in range(0,m,tm):
+      for col in range(0,n,tn):
+        rows,cols = min(tm,m-row),min(tn,n-col)
+        for reduction in range(0,k,tk):
+          depth = min(tk,k-reduction)
+          packet = bytearray(size)
+          struct.pack_into('<4I',packet,0,rows,cols,depth,int(reduction == 0))
+          pack_rectangle(packet,aoff,a+4*(abase+row*am+reduction*ak),rows,depth,am,ak,tk)
+          pack_rectangle(packet,boff,b+4*(bbase+reduction*bk+col*bn),depth,cols,bk,bn,tn)
+          self.dev.packet_in.write(packet)
+          self.dev.packet_out.write(b'\xa5'*size)
+          start = time.perf_counter()
+          self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
+          elapsed += time.perf_counter()-start
+        result = self.dev.packet_out.read(tm*tn*4)
+        for r in range(rows): ctypes.memmove(c+4*((row+r)*n+col),result[r*tn*4:(r*tn+cols)*4],cols*4)
+    return elapsed if wait else None
+
+def pack_rectangle(packet:bytearray, offset:int, address:int, rows:int, cols:int, row_stride:int, col_stride:int, pitch:int):
+  """Copy float32 storage as bits; all multiply/add/reduction work stays on the NPU."""
+  if col_stride == 1:
+    for r in range(rows): packet[offset+r*pitch*4:offset+(r*pitch+cols)*4] = ctypes.string_at(address+r*row_stride*4,cols*4)
+  elif row_stride == 1:
+    dest = memoryview(packet)[offset:offset+rows*pitch*4].cast('I')
+    for c in range(cols): dest[c:rows*pitch:pitch] = memoryview(ctypes.string_at(address+c*col_stride*4,rows*4)).cast('I')
+  else:
+    for r in range(rows):
+      for c in range(cols):
+        start = offset+(r*pitch+c)*4
+        packet[start:start+4] = ctypes.string_at(address+4*(r*row_stride+c*col_stride),4)
+
 class XDNAAllocator(HostAllocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     self.dev.raw.check_open()
-    if options.external_ptr is not None: return super()._alloc(size, options)
+    # Host timeline storage must outlive driver teardown: other allocators can
+    # still inspect it while Python destroys mapped buffers during shutdown.
+    if options.host or options.external_ptr is not None: return super()._alloc(size, options)
     with self.dev.raw.lock:
       bo = self.dev.raw.alloc(size)
       assert bo.mapping is not None
@@ -94,8 +140,12 @@ class XDNAAllocator(HostAllocator):
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     if self.dev.raw.pid != os.getpid(): return
-    if storage.meta is not None:
+    if isinstance(storage.meta,XDNABuffer):
       with self.dev.raw.lock: storage.meta.close()
+    else: super()._free(storage,options)
+
+  def free(self, storage:BufferStorage, size:int, options:BufferSpec|None=None):
+    if self.dev.raw.fd >= 0: super().free(storage,size,options)
 
 class XDNADevice(Compiled):
   renderers = [XDNARenderer]

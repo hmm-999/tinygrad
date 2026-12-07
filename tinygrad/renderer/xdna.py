@@ -4,6 +4,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target, round_up
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer
+from tinygrad.renderer.xdna_gemm import match_gemm, render_gemm
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -129,7 +130,7 @@ class XDNACompiler(Compiler):
     self.peano, self.aiecc = os.environ.get('XDNA_PEANO', ''), os.environ.get('XDNA_AIECC', '')
     if not self.peano or not self.aiecc: raise RuntimeError("XDNA compilation needs XDNA_PEANO and XDNA_AIECC; enter the Nix dev shell")
     fingerprint = hashlib.sha256((self.peano+'\0'+self.aiecc).encode()).hexdigest()[:16]
-    super().__init__(f'compile_xdna_v6_{fingerprint}')
+    super().__init__(f'compile_xdna_v7_{fingerprint}')
 
   def compile(self, src:str) -> bytes:
     spec = json.loads(src)
@@ -182,6 +183,7 @@ class XDNARenderer(ClangRenderer):
   def render(self, uops:list[UOp]) -> str:
     if any(u.dtype == dtypes.float64 for u in uops): raise NotImplementedError("XDNA float64 arithmetic is unsupported")
     total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
+    if total > MAX_PACKET_BYTES and (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
     self.tiling = affine_tiles(uops) if total > MAX_PACKET_BYTES else None
     return super().render(uops)
 
