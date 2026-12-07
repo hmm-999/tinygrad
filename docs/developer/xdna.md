@@ -177,9 +177,10 @@ results are checked with tolerances against independent references.
   and an explicit **8 KiB stack** occupy tile data memory. Compiler stack reports
   conservatively bound generated frames, with 1 KiB reserved for support code.
   The linker also checks tile program-memory capacity.
-- GEMM and window kernels submit up to **16 packets per driver command**, with
-  separate input/output host BOs of up to **256 KiB** each. Compact BF16 outputs
-  use the existing 16 KiB output BO. Each active tile consumes one packet at a
+- GEMM, grouped matvec and window kernels submit up to **16 packets per driver
+  command**, with separate input/output host BOs of up to **256 KiB** each.
+  Compact BF16 projection and FP32 matvec results use the 16 KiB output BO.
+  Each active tile consumes one packet at a
   time. Unbatched kernels retain their smaller BOs and cache-sync footprint.
   Packet sizing covers both input storage and the complete output tile. Small-K
   matrices can have a larger output than input; `[5,2] @ [2,2000]` is a regression
@@ -196,6 +197,9 @@ results are checked with tolerances against independent references.
   Proven constant strides allow the runtime to pack only the selected elements.
   The backing allocation does not have to fit in tile SRAM. See the context
   extension below for its bounds and control-flow checks.
+- During single-token decode, a grouped FP32 matrix-vector kernel can stream the
+  occupied prefix of a value cache and share each attention score across up to
+  32 output channels. See [decode attention over the live cache prefix](#decode-attention-over-the-live-cache-prefix).
 - Float32 and explicitly widened BF16 matrix multiplication can stream both inputs and keep partial
   sums on the tile across reduction chunks. Transposed input storage and uneven
   tails are supported, including reductions split across head and head-dimension
@@ -724,7 +728,7 @@ with failed full-model comparisons: a matrix test supplies identical rounded
 inputs, while each model independently computes the activations it rounds.
 
 The optional [profiler](../../examples/xdna_profile.py) records each inference phase
-by GEMM, gather, windowed, and generic programs. `raw_run_s` includes synchronization,
+by GEMM, grouped matvec, gather, windowed, and generic programs. `raw_run_s` includes synchronization,
 submission, and waiting; it is **not device-only compute time**. `other_program_s`
 is the remaining program time, including packing/copies/checks/control flow.
 `other_inference_s` includes graph preparation and compilation outside programs.
@@ -851,6 +855,66 @@ Window time fell from 6.447 s to 2.554 s, and total replay from 24.971 s to
 21.205 s (1.18×). These model numbers are individual profiled runs; the paired
 kernel measurements above provide the repeated comparison. Matrix arithmetic
 and its 4,194 replay submissions are unchanged.
+
+### Decode attention over the live cache prefix
+
+For one generated token, each head takes a weighted sum of the cached values.
+SmolLM2 has nine query heads and three KV heads. Query heads 0, 1 and 2 each
+have their own scores and share the first KV head's values. At position 19,
+each of their 64 output channels uses the first 20 scores and value rows.
+
+The compiler recognizes a zero-initialized FP32 dot product with reduction
+bound `position + 1`. It checks contiguous score and output indices, row-major
+value strides and the bounds of both group base addresses across the whole cache.
+One AIE tile accumulates up to 32 neighboring channels in the original token order.
+Each input packet carries at most 64 scores and the corresponding value block.
+The host reads the current position on each replay, packs just the live rows,
+and copies completed channels from the compact output packet. Other loop layouts
+continue through the ordinary renderer. [Compiler recognition](../../tinygrad/renderer/xdna_matvec.py)
+
+At 20 tokens, one layer needs 18 packets (9 heads × 2 channel blocks) and two
+raw driver submissions. At 1,024 tokens, each block needs 16 packets, for 18
+submissions per layer. The previous window layout uses 36 submissions at both
+lengths. A paired NPU test alternated both kernels after a warmup and measured
+five calls per layout. Median wall times were 60.8 ms and 2.21 ms at 20 tokens
+(74.7 ms and 2.25 ms on a second visit with fresh inputs), and 117.9 ms and
+62.8 ms at 1,024. Across those cases, neighboring packet
+boundaries, and input changes at the same addresses, the two NPU outputs
+matched bit-for-bit. The independent NumPy check passed with NaNs in every
+unused row. The long-prefix comparison measures this reduction in isolation.
+
+To compare the complete model in the Nix shell, run both modes in fresh
+processes. The profile records successful full-logit and greedy-token checks
+per step, matvec calls, and raw submissions.
+
+```sh
+for mode in 0 1; do
+  XDNA_MATVEC="$mode" python -m examples.xdna_llm --device XDNA \
+    --model /tmp/smollm2-135m-instruct --linear-dtype bfloat16-residual \
+    --max-context 1024 --kv-dtype float32 --verify --tokens 8 \
+    --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
+    --profile "/tmp/xdna-smollm2-matvec-$mode.json"
+done
+```
+
+On this NPU the normal runner measured the following results for SmolLM2-135M.
+Each mode used the same 17-token prompt, FP32 cache, three-term BF16 projections
+and eight generated tokens. Both runs produced ` capital of Italy. Paris is the capital`.
+All 49,152 logits at every step passed the CPU comparison at `rtol=2e-4, atol=2e-4`.
+The maximum absolute difference was 0.00004673 in both runs.
+
+| Warm decode on raw XDNA | Window kernel | Grouped matvec |
+| --- | ---: | ---: |
+| Wall time, median of five successive replays | 8.40 s/token | 6.26 s/token |
+| Replay range | 7.62–8.64 s/token | 6.12–6.62 s/token |
+| Attention-value submissions per token, 30 layers | 1,080 | 60 |
+| All driver submissions per token | 4,812 | 3,792 |
+
+A second comparison with per-program tracing measured 7.69 and 6.37 s/token
+respectively, with the same submission counts. These comparisons cover short
+decode histories. Prefill used the existing kernels. In the normal grouped
+matvec run the median replay spent 0.098 s in the 30 attention-value programs,
+3.42 s in the 211 dense projections, and 1.89 s in generic programs.
 
 ### Native BF16 inputs with FP32 accumulation
 
@@ -1126,9 +1190,9 @@ all observed matrix and full-model checks to pass.
 
 This diagnostic assumes live runtime-owned buffers without concurrent external
 mutation and static dense projection shapes. It checks the observed GEMMs and
-their data transport. It does not independently validate generic, gather or window
-kernels, prove the origin of their input values, or establish full-model agreement.
-All reported elapsed time includes CPU checking and is **not benchmark timing**.
+their data transport using the actual input values at dispatch. The separate
+full-logit comparison also covers the effects of grouped matvec, gather, window
+and generic kernels on the model output. Diagnostic elapsed time includes CPU checking.
 
 On the same 17-token SmolLM2 prompt, an eight-token BF16 run completed
 ` capital of Italy. Paris is the capital`. All **1,688 compiled BF16 GEMMs**

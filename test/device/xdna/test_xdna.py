@@ -199,6 +199,51 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_prefix_matvec(self,channels,lengths):
+    import numpy as np
+    from extra.xdna.window_bench import kernel_uops
+    from tinygrad import Context, Device
+    from tinygrad.helpers import Target, ceildiv
+    from tinygrad.renderer import TinyELF
+    from tinygrad.renderer.xdna import XDNARenderer
+    from tinygrad.runtime.ops_xdna import XDNAProgram
+    dev = Device['XDNA']
+    with patch('extra.xdna.window_bench.CHANNELS',channels): uops = kernel_uops('attention')
+    signature = tuple((p.arg.name,p.addrspace,p.dtype,p._shape) for p in uops if p.op is Ops.PARAM)
+    renderer = XDNARenderer(Target('XDNA'))
+    programs = []
+    for enabled in (0,1):
+      with Context(XDNA_MATVEC=enabled): src = renderer.render(uops)
+      program = XDNAProgram(dev,TinyELF(renderer.compiler.compile_cached(src),'attention',renderer.target,signature))
+      self.assertEqual('matvec' in program.meta,bool(enabled))
+      programs.append(program)
+    rng = np.random.default_rng(37)
+    scores,cache = np.empty((9,1024),np.float32),np.empty((2,3,1024,channels),np.float32)
+    guard = np.empty(9*channels+8,np.float32)
+    out = guard[4:-4].reshape(9,channels)
+    addresses = (out.ctypes.data,scores.ctypes.data,cache.ctypes.data)
+    for length in lengths:
+      scores[:] = rng.standard_normal(scores.shape,dtype=np.float32)/32
+      cache[:] = rng.standard_normal(cache.shape,dtype=np.float32)
+      scores[:,length:],cache[:,:,length:] = np.nan,np.nan
+      if length == 1:
+        scores[:3,0] = (-0.,1.,-1.)
+        cache[1,0,0,:4].view(np.uint32)[:] = [0x80000000,0,1,0x80000001]
+      ref = np.stack([scores[h,:length]@cache[1,h//3,:length] for h in range(9)])
+      outputs = []
+      for program in programs:
+        guard.fill(-999.5)
+        with patch.object(dev.raw,'run',wraps=dev.raw.run) as run: program(*addresses,length-1)
+        if 'matvec' in program.meta: self.assertEqual(run.call_count,ceildiv(9*ceildiv(channels,32)*ceildiv(length,64),16))
+        elif channels == 64: self.assertEqual(run.call_count,36)
+        self.assertTrue((guard[:4]==-999.5).all() and (guard[-4:]==-999.5).all())
+        np.testing.assert_allclose(out,ref,rtol=3e-4,atol=2e-4,equal_nan=False)
+        outputs.append(out.view(np.uint32).copy())
+      np.testing.assert_array_equal(*outputs)
+    for pos in (-1,1024):
+      with self.assertRaisesRegex(ValueError,'position outside'), patch.object(dev.raw,'run',side_effect=AssertionError):
+        programs[1](*addresses,pos)
+
   def check_deep_bf16_tiles(self):
     import numpy as np
     from extra.xdna.bf16_bench import metadata, signature
@@ -326,6 +371,8 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_context_cache()
     self.check_bf16()
     self.check_deep_bf16_tiles()
+    self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
+    self.check_prefix_matvec(35,(65,129))
     import numpy as np
     from tinygrad import Tensor, TinyJit
     rng = np.random.default_rng(42)

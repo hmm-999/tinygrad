@@ -17,7 +17,7 @@ from types import SimpleNamespace
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(REPO))
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import Target
+from tinygrad.helpers import Context, Target
 from tinygrad.renderer.xdna import MAX_PACKET_BYTES, XDNACompiler, XDNARenderer, tile_program
 from tinygrad.renderer.xdna_window import MAX_WINDOW_BATCH, window_steps
 from tinygrad.uop.ops import Ops, UOp, graph_rewrite
@@ -66,7 +66,8 @@ def kernel_uops(case:str) -> list[UOp]:
 def render_case(case:str) -> tuple[dict,list[UOp]]:
   uops = kernel_uops(case)
   renderer = XDNARenderer(Target('XDNA'))
-  spec = json.loads(renderer.render(uops))
+  # This benchmark compares batching in the general window kernel.
+  with Context(XDNA_MATVEC=0): spec = json.loads(renderer.render(uops))
   if 'window' not in spec: raise RuntimeError(f'{case} did not render as a window kernel')
   return spec,[u for u in uops if u.op is Ops.PARAM]
 

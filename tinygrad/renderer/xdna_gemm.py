@@ -75,20 +75,15 @@ def reduction_tiles(g, tk):
     for k in range(0,depth,tk):
       yield a+k*ak,b+k*bk,min(tk,depth-k),not any(indices) and k == 0
 
-def match_gemm(uops:list[UOp]):
-  # Import here to keep the generic renderer independent of this specialization.
-  from tinygrad.renderer.xdna import affine_stride
-  params = [u for u in uops if u.op is Ops.PARAM]
+def match_dot(uops:list[UOp], params:list[UOp], ranges:list[UOp]) -> tuple[list[UOp],list[UOp],list[UOp],int]|None:
+  """Find a register accumulator reset, multiply-add loop, and final global store."""
   buffers = [u for u in uops if u.op is Ops.BUFFER]
-  ranges = [u for u in uops if u.op is Ops.RANGE]
   stores = [u for u in uops if u.op is Ops.STORE]
   loads = [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.GLOBAL]
-  if len(params) != 3 or len(buffers) != 1 or len(ranges) < 2 or len(stores) != 3 or len(loads) != 2: return None
-  if any(p.addrspace != AddrSpace.GLOBAL or p.dtype not in (dtypes.float32,dtypes.bfloat16) for p in params): return None
+  if len(buffers) != 1 or len(ranges) < 2 or len(stores) != 3 or len(loads) != 2: return None
   acc = buffers[0]
   if acc.dtype != dtypes.float32 or acc.addrspace != AddrSpace.REG or acc.max_numel() != 1: return None
   if any(u.op in (Ops.IF,Ops.BACKEDGE,Ops.CALL,Ops.BARRIER,Ops.SPECIAL) for u in uops): return None
-  if any(r.dtype != dtypes.int32 or r.src[0].vmin != r.src[0].vmax or not 1 < r.src[0].vmax < 2**31 for r in ranges): return None
   def index(u, buf):
     u = u.without_after
     return u.op is Ops.INDEX and u.src[0].without_after is buf
@@ -122,6 +117,18 @@ def match_gemm(uops:list[UOp]):
     if u.op is Ops.END:
       if len(u.src) != 2 or not stack or stack.pop() is not u.src[1]: return None
   if stack or len(outers) not in (1,2) or ranges[:len(outers)] != outers or len(outers) == len(ranges): return None
+  return outers,stores,loads,input_itemsize
+
+def match_gemm(uops:list[UOp]):
+  from tinygrad.renderer.xdna import affine_stride
+  params = [u for u in uops if u.op is Ops.PARAM]
+  ranges = [u for u in uops if u.op is Ops.RANGE]
+  if len(params) != 3 or any(p.addrspace != AddrSpace.GLOBAL or p.dtype not in (dtypes.float32,dtypes.bfloat16) for p in params): return None
+  if any(r.dtype != dtypes.int32 or r.src[0].vmin != r.src[0].vmax or not 1 < r.src[0].vmax < 2**31 for r in ranges): return None
+  if (dot:=match_dot(uops,params,ranges)) is None: return None
+  outers,stores,loads,input_itemsize = dot
+  output = stores[-1]
+  c = output.src[0].src[0]
   reds = ranges[len(outers):]
   red = reds[-1]
   bounds = {r:int(r.src[0].vmax) for r in ranges}
@@ -242,7 +249,10 @@ extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
 
 def render_gemm(meta, native_bf16:bool=True) -> str:
   if gemm_input_itemsize(meta['gemm']) == 2: return render_bf16_gemm(meta,native_bf16)
-  tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'])
+  return render_fp32_gemm(meta,meta['gemm']['shape'])
+
+def render_fp32_gemm(meta, shape) -> str:
+  tm,tn,tk,aoff,boff,size = gemm_layout(shape)
   # Partial sums live on the NPU across submissions. Each output tile starts
   # with reset=1, including JIT replay and re-entry after context replacement.
   source = f'''static float accumulator[{tm*tn}] __attribute__((aligned(32)));
@@ -254,7 +264,7 @@ void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
     for (unsigned int m=0; m<header[0]; m++)
       for (unsigned int n=0; n<header[1]; n++)
         accumulator[m*{tn}+n] += a[m*{tk}+k]*b[k*{tn}+n];
-  for (unsigned int i=0; i<{size}; i++) out[i]=0;
+  for (unsigned int i=0; i<{meta.get('output_size',size)}; i++) out[i]=0;
   for (unsigned int m=0; m<header[0]; m++)
     for (unsigned int n=0; n<header[1]; n++) ((float*)out)[m*{tn}+n]=accumulator[m*{tn}+n];
 }}

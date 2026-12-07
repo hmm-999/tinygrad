@@ -1,16 +1,18 @@
 from __future__ import annotations
 import hashlib, json, os, pathlib, struct, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import Target, round_up
+from tinygrad.helpers import ContextVar, Target, round_up
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer, create_non_native_float_pats, pm_bf16_ushort_const, pm_narrow_uint
-from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, match_gemm, render_gemm
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, match_gemm, render_gemm, render_fp32_gemm
+from tinygrad.renderer.xdna_matvec import match_matvec
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
 from tinygrad.renderer.xdna_window import window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
 MAX_PACKET_BYTES = 16384
+XDNA_MATVEC = ContextVar('XDNA_MATVEC',1)
 
 def affine_stride(idx:UOp, r:UOp) -> int:
   if idx is r: return 1
@@ -218,6 +220,8 @@ class XDNARenderer(ClangRenderer):
     if total > MAX_PACKET_BYTES and (gather:=match_gather(uops)) is not None: return render_gather(gather)
     if (total > MAX_PACKET_BYTES or any(u.op is Ops.PARAM and u.dtype == dtypes.bfloat16 for u in uops)) and \
         (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
+    if XDNA_MATVEC and total > MAX_PACKET_BYTES and (mv:=match_matvec(uops)) is not None:
+      return render_fp32_gemm(mv,(1,*mv['matvec']['shape'][1:]))
     self.tiling, self.windowing = None, None
     if total > MAX_PACKET_BYTES:
       try: self.tiling = affine_tiles(uops)

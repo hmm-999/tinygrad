@@ -21,6 +21,7 @@ from tinygrad.helpers import prod
 from tinygrad.renderer.xdna_gemm import validate_gemm
 from tinygrad.runtime.ops_xdna import XDNAProgram
 from examples.xdna_llm import LINEAR_MODES, REPOSITORY, REVISION, checkpoint, load_models
+from examples.xdna_profile import CATEGORIES
 from tinygrad.llm.tokenizer import SimpleTokenizer
 
 @dataclass
@@ -91,7 +92,7 @@ class GemmVerifier:
   def __init__(self, path:pathlib.Path, metadata:dict):
     self.path,self.active = path,False
     self.report = {'schema_version':1,'status':'running','metadata':metadata,'phases':[],'kernels':{},
-                   'scope':'exact-input compiled GEMMs only; generic/window/gather kernels are not independently checked',
+                   'scope':'independent checks cover compiled dense GEMMs at their actual input values',
                    'timing':'diagnostic wall time including CPU references and reporting; not benchmark timing'}
 
   def save(self):
@@ -119,7 +120,7 @@ class GemmVerifier:
     @wraps(original)
     def call(program,*args,**kwargs):
       if threading.get_ident() != owner: return original(program,*args,**kwargs)
-      category = next((kind for kind in ('gemm','gather','window') if kind in program.meta),'generic')
+      category = next((kind for kind in CATEGORIES[:-1] if kind in program.meta),'generic')
       phase['program_calls'][category] = phase['program_calls'].get(category,0)+1
       if category != 'gemm': return original(program,*args,**kwargs)
       g = program.meta['gemm']

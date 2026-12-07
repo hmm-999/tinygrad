@@ -8,7 +8,8 @@ from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
-from tinygrad.renderer.xdna_window import validate_window, window_steps
+from tinygrad.renderer.xdna_matvec import validate_matvec
+from tinygrad.renderer.xdna_window import evaluate, validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
 
@@ -17,6 +18,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'matvec' in meta:
+    validate_matvec(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'window' in meta:
     validate_window(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -55,6 +59,9 @@ class XDNAProgram(Program['XDNADevice']):
       if (space == AddrSpace.ALU) != p['scalar'] or prod(to_max_shape(shape))*dtype.itemsize != p['buffer_size']:
         raise ValueError("XDNA argument storage does not match its signature")
       if 'window' in self.meta and p['itemsize'] != dtype.itemsize: raise ValueError('XDNA window element size does not match its signature')
+      if 'matvec' in self.meta and (dtype != (dtypes.int32 if p['scalar'] else dtypes.float32) or
+                                    space != (AddrSpace.ALU if p['scalar'] else AddrSpace.GLOBAL)):
+        raise ValueError('XDNA matvec operand does not match its signature')
     if 'gemm' in self.meta:
       g = self.meta['gemm']
       input_dtype = dtypes.bfloat16 if gemm_input_itemsize(g) == 2 else dtypes.float32
@@ -75,7 +82,7 @@ class XDNAProgram(Program['XDNADevice']):
         for b, q in zip(args[i+1:], params[i+1:]):
           if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
-      if 'gemm' in self.meta: return self._gemm(args,wait,timeout)
+      if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
       trips, chunk = self.meta['tiles']
@@ -185,14 +192,22 @@ class XDNAProgram(Program['XDNADevice']):
     return elapsed if wait else None
 
   def _gemm(self, args, wait, timeout):
-    g = self.meta['gemm']
-    m,n,_ = g['shape']
+    if (mv:=self.meta.get('matvec')) is not None:
+      _,n,capacity = mv['shape']
+      pos = args[mv['roles'][3]]
+      if type(pos) is not int or not 0 <= pos < capacity: raise ValueError('XDNA matvec position outside compiled bounds')
+      # Layout is fixed at compile time. Only the live K range is submitted.
+      g = {'shape':[1,n,capacity],'roles':mv['roles'][:3],'strides':[[0,1],[n,1]],'k_axes':[[pos+1,1,n]]}
+    else: g = self.meta['gemm']
     itemsize = gemm_input_itemsize(g)
     tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'],itemsize,g.get('tile_k',64))
     output_size = self.meta.get('output_size',size)
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
-    abase,bbase = g['bases']
+    m,n,_ = g['shape']
+    if mv is not None:
+      rows_iter = ((h,1,evaluate(mv['bases'][0],(),(h,)),evaluate(mv['bases'][1],(),(h,))) for h in range(mv['shape'][0]))
+    else: rows_iter = ((r,min(tm,m-r),g['bases'][0]+r*am,g['bases'][1]) for r in range(0,m,tm))
     batch = self.meta['batch']
     inp,out = (self.dev.packet_in,self.dev.packet_out) if batch == 1 else (self.dev.batch_in,self.dev.batch_out)
     # The driver syncs whole buffer objects. A batch of compact FP32 result
@@ -217,8 +232,7 @@ class XDNAProgram(Program['XDNADevice']):
           begin = slot*output_size+r*tn*4
           ctypes.memmove(c+4*((row+r)*n+col),result[begin:begin+cols*4],cols*4)
       return duration
-    for row in range(0,m,tm):
-      rows = min(tm,m-row)
+    for row,rows,abase,bbase in rows_iter:
       for first_col in range(0,n,tn*compute_tiles):
         # Each tile owns a contiguous slice of the DMA batch and its own K
         # accumulator. A missing column block leaves that tile's slots zero.
@@ -228,7 +242,7 @@ class XDNAProgram(Program['XDNADevice']):
             slot = lane_base+used
             base = slot*size
             struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
-            pack_rectangle(packet,base+aoff,a+itemsize*(abase+row*am+ashift),rows,depth,am,ak,tk,itemsize)
+            pack_rectangle(packet,base+aoff,a+itemsize*(abase+ashift),rows,depth,am,ak,tk,itemsize)
             pack_rectangle(packet,base+boff,b+itemsize*(bbase+bshift+col*bn),depth,cols,bk,bn,tn,itemsize)
             if ki+1 == k_packets: finished.append((slot,row,col,rows,cols))
           used += 1
