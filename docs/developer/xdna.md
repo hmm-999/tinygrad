@@ -974,6 +974,57 @@ whole-model speed ratio therefore must not all be attributed to batching. The
 paired window benchmark isolates that change more directly. This additional
 passing run does not promote the vector candidate to the default backend.
 
+### Checking compiled projections inside a model
+
+The opt-in [compiled GEMM diagnostic](../../extra/xdna/verify_llm.py) checks the
+actual programs invoked by the model, including TinyJit capture and replay.
+It takes immutable copies of each GEMM's input storage, calls the original
+program once, then copies its output. The existing device lock covers these
+copies and execution. Independent NumPy views reconstruct logical matrices from
+roles, bases, strides and nested reduction axes; they do not use the production
+packet-packing code. BF16 values widen by shifting their storage bits into FP32.
+Every matrix result must meet the existing `rtol=3e-4, atol=2e-4` tolerance.
+
+```sh
+python -m extra.xdna.verify_llm --run --model /tmp/smollm2-135m-instruct \
+  --linear-dtype bfloat16 --tokens 8 --report /tmp/xdna-llm-verification.json
+```
+
+The generated token always comes from the NPU output. CPU verification never
+replaces model values or adds operations to the captured graph. Both models
+receive the same target-selected token prefix. Full-model logits still use the
+unchanged `rtol=2e-4, atol=2e-4` check and exact greedy-token agreement. This
+diagnostic records those failures and continues the token trace; the ordinary
+example's `--verify` still stops at the first failure. KL divergence is descriptive
+only and never overrides a failed comparison.
+
+Each phase must observe 211 GEMMs for the pinned 30-block model. Reports retain
+actual dtypes, input and compiled-payload hashes, coverage counts, and separate
+matrix/full-model outcomes. A matrix mismatch or execution error stops immediately;
+matrix mismatches also save the exact operands, output, metadata and executable
+payloads in an NPZ capture. Capture/report write errors preserve the original
+failure. Early EOS records only phases actually reached, so a short run cannot
+claim replay coverage. Exit 2 denotes retained full-model failures; exit 0 requires
+all observed matrix and full-model checks to pass.
+
+This diagnostic assumes live runtime-owned buffers without concurrent external
+mutation and static dense projection shapes. It checks the observed GEMMs and
+their data transport. It does not independently validate generic, gather or window
+kernels, prove the origin of their input values, or establish full-model agreement.
+All reported elapsed time includes CPU checking and is **not benchmark timing**.
+
+On the same 17-token SmolLM2 prompt, an eight-token BF16 run completed
+` capital of Italy. Paris is the capital`. All **1,688 compiled BF16 GEMMs**
+(211 per phase) passed, across nine distinct metadata/payload identities and
+five decode replays. Every greedy token matched the CPU reference. All eight
+strict full-logit checks still failed, with maximum absolute differences from
+0.096865 to 0.202094; the tool exited 2 and retained `full_model_validation=failed`.
+Observed KL(CPU || NPU) ranged from 0.00000226 to 0.00039340, with no KL pass
+criterion. The largest absolute matrix difference was 0.005859 on a large-valued
+output; every element met the fixed combined relative/absolute matrix tolerance.
+These results extend projection checking to the actual model execution, while
+leaving the unresolved full-model precision comparison visible.
+
 ## Validation and debugging
 
 ```sh
