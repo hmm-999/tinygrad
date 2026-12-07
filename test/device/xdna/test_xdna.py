@@ -153,6 +153,28 @@ class TestXDNACompilerContract(unittest.TestCase):
     self.assertGreater(affine_tiles(prefix+[init]+suffix)[2], 1)
     with self.assertRaises(NotImplementedError): affine_tiles(prefix+suffix)
 
+  def test_symbolic_inner_bound_is_not_an_outer_value_dependency(self):
+    r = UOp.range(9,0,dtype=dtypes.int32)
+    pos = UOp.variable('pos',0,15,dtype=dtypes.int32)
+    j = UOp.range(pos+1,1,dtype=dtypes.int32)
+    j = j.replace(src=(j.src[0].after(r),))
+    self.assertEqual(affine_stride(r*1024+j*64,r),1024)
+    dependent = UOp.range(r+1,2,dtype=dtypes.int32)
+    with self.assertRaises(NotImplementedError): affine_stride(dependent,r)
+
+  def test_xdna_reduction_boundaries_do_not_materialize_broadcast_product(self):
+    from tinygrad import Tensor
+    from tinygrad.codegen.indexing import IndexingContext, realize_xdna_reduction
+    for device in ('CPU','XDNA'):
+      a,b = Tensor.empty(4,576,device=device),Tensor.empty(576,1536,device=device)
+      y = (a+2)@(b+1)
+      ctx = IndexingContext()
+      for u in y.uop.toposort():
+        if u.op is Ops.REDUCE: realize_xdna_reduction(ctx,u)
+      self.assertEqual(len(ctx.non_removable),3 if device == 'XDNA' else 0)
+      self.assertTrue(all(u.numel() <= 576*1536 for u in ctx.non_removable))
+      self.assertEqual(ctx.realize_map,ctx.non_removable)
+
   def test_packet_capacity(self):
     for size in (0,63,16448):
       with self.assertRaises(ValueError): tile_program(size)
@@ -217,16 +239,23 @@ class TestXDNAHardware(unittest.TestCase):
     np.testing.assert_allclose((tensor(a+1)@tensor(b)).numpy(),(a+1)@b,rtol=2e-4,atol=2e-5)
     # Stream model-sized projections and uneven tails through bounded packets.
     from tinygrad.device import Device
+    from tinygrad.runtime.ops_xdna import XDNAProgram
     raw = Device['XDNA'].raw
+    original_gemm = XDNAProgram._gemm
     for m,k,n,at,bt in [(1,576,1536,False,False),(16,576,1536,False,False),
                          (5,129,67,False,True),(5,129,67,True,False),(5,129,67,True,True)]:
       with self.subTest(shape=(m,k,n),transpose=(at,bt)):
         a,b = rng.normal(size=(m,k)).astype(np.float32),rng.normal(size=(k,n)).astype(np.float32)
         ta = (tensor(a.T.copy()).T if at else tensor(a)).realize()
         tb = (tensor(b.T.copy()).T if bt else tensor(b)).realize()
-        with patch.object(raw,'run',wraps=raw.run) as run:
+        submissions = []
+        def counted_gemm(program,*args):
+          with patch.object(raw,'run',wraps=raw.run) as run: ret = original_gemm(program,*args)
+          submissions.append(run.call_count)
+          return ret
+        with patch.object(XDNAProgram,'_gemm',counted_gemm):
           actual = (ta@tb).numpy()
-        self.assertEqual(run.call_count,((m+3)//4)*((n+31)//32)*((k+63)//64))
+        self.assertEqual(submissions,[((m+3)//4)*((n+31)//32)*((k+63)//64)])
         np.testing.assert_allclose(actual,a@b,rtol=3e-4,atol=2e-4)
     @TinyJit
     def mm(a,b): return (a@b).realize()
@@ -243,6 +272,8 @@ class TestXDNAHardware(unittest.TestCase):
       'np.testing.assert_array_equal((a@b).numpy(),np.full((1,67),129,np.float32))'],
       env={**os.environ,'DEV':'XDNA','PYTHONFAULTHANDLER':'1'},capture_output=True,text=True,timeout=60)
     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    from examples.xdna import transformer
+    transformer()
     maps = pathlib.Path('/proc/self/maps').read_text().lower()
     self.assertNotIn('libxrt', maps)
     self.assertNotIn('libhrx', maps)

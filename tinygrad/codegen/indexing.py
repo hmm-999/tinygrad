@@ -39,7 +39,19 @@ def realize_custom_kernel_srcs(ctx:IndexingContext, c:UOp) -> None:
       ctx.realize_map[s] = None
       ctx.non_removable[s] = None
 
+def realize_xdna_reduction(ctx:IndexingContext, tr:UOp) -> None:
+  if not isinstance(tr.device,str) or tr.device.split(':')[0] != 'XDNA': return
+  # Keep reductions separate from their consumers, and materialize transformed
+  # operands before broadcasting them into a matrix product. The expanded
+  # product itself must stay fused with the reduction.
+  values = [tr]
+  if (src:=tr.src[0].base).op is Ops.MUL: values += [s.base for s in src.src]
+  for s in values:
+    if s.op not in ALWAYS_CONTIGUOUS:
+      ctx.realize_map[s] = ctx.non_removable[s] = None
+
 pm_generate_realize_map = PatternMatcher([
+  (UPat(Ops.REDUCE, name="tr"), realize_xdna_reduction),
   # realize the inputs of custom kernel calls
   (UPat(Ops.CALL, src=(UPat((Ops.SINK, Ops.PROGRAM)),), name="c", allow_any_len=True), realize_custom_kernel_srcs),
   # always realize

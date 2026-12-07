@@ -8,7 +8,8 @@ scheduler, compilation, staging copies, and command submission.
 This backend is experimental. It implements a general UOp renderer, compiler,
 allocator, device, synchronous program execution, and TinyJit replay. It currently
 uses one compute tile and has conservative memory and operation limits. Running
-a large pretrained LLM such as Qwen 3.5 9B remains outside its supported coverage.
+a complete pretrained LLM remains outside its validated coverage. A complete
+SmolLM2-sized transformer block, including cached decoding, is validated below.
 
 ## Run it
 
@@ -28,6 +29,7 @@ python -m examples.xdna --probe
 DEV=XDNA python -c 'from tinygrad import Tensor; print((Tensor([1, 2, 3])+7).numpy())'
 DEV=XDNA python -m examples.xdna --steps 200
 DEV=XDNA python -m examples.xdna --matmul
+python -m examples.xdna --transformer
 ```
 
 The training command runs a small two-layer network on XOR. It exercises random
@@ -39,6 +41,11 @@ and `[16,576] @ [576,1536]`, plus an uneven shape, against NumPy. These exercise
 the feed-forward dimensions of SmolLM2-135M without downloading its weights.
 Reported times cover warmed JIT replay, host staging, synchronization, and result
 readback; they are not token-generation speeds or NPU-only compute timings.
+
+`--transformer` uses tinygrad's existing `TransformerBlock` with identical random
+weights on CPU and XDNA. It checks a four-token prefill and one-token decode with
+symbolic cache positions and TinyJit replay. It downloads no weights and does not
+generate text. The example selects each device explicitly.
 
 `Tensor(..., device="XDNA")` selects the NPU explicitly. `XDNA:1` selects
 `/dev/accel/accel1`. The backend does not silently move unsupported kernels to the
@@ -142,11 +149,21 @@ results are checked with tolerances against independent references.
   and reductions over 2,003 rows. Masked tails preserve untouched output bytes.
 - Plain float32 matrix multiplication can stream both inputs and keep partial
   sums on the tile across reduction chunks. Transposed input storage and uneven
-  tails are supported; batched matrices and fused epilogues are not yet recognized.
+  tails are supported, including reductions split across head and head-dimension
+  axes. Batched matrices use the general renderer when their windows fit; the
+  streamed GEMM recognizer does not yet support them or fused epilogues.
+- XDNA scheduling preserves reduction outputs and transformed product operands
+  as intermediate buffers. This prevents normalization, activation functions, or
+  output views from becoming unsupported fused matrix kernels. The expanded
+  multiply tensor stays fused with its reduction; it is never materialized just
+  to separate these operations. This conservative choice adds dispatches.
 - General multidimensional tiling, other long reductions, and non-affine large
   gathers are unfinished. The conservative
   tiler raises `NotImplementedError` for these cases. An optimizer can flatten
   an otherwise simple matrix operation into a non-affine access pattern.
+  Bounded non-affine accesses can retain their entire access window if that
+  window fits the packet alongside the other arguments; grouped-query attention
+  uses this for shared key/value heads.
 - Float32 and integer arithmetic are supported within compiler/code-size limits.
   Float16 and bfloat16 use tinygrad's existing software decomposition and storage
   conversion. Float64 arithmetic is rejected. Out-of-range float-to-integer
@@ -172,11 +189,39 @@ JIT replay and execution after replacing a hardware context. The host only copie
 storage bytes; the tile performs every multiply and add.
 
 For the one-token 576-to-1536 projection, the weights occupy 3,538,944 bytes but
-each packet occupies 8,512 bytes. That takes `48*9 = 432` synchronous submissions.
-The 16-token projection takes 1,728 submissions of 9,280 bytes. This removes a
+each packet occupies 8,512 bytes. The matrix streamer takes `48*9 = 432`
+synchronous submissions. The 16-token projection takes 1,728 matrix submissions
+of 9,280 bytes. Intermediate-buffer copies add separate submissions. This removes a
 capacity limit; scalar arithmetic, repeated weight transfers, and submission
 overhead still limit speed. The implementation does not yet use the NPU's matrix
 instructions or other compute tiles.
+
+## Transformer block validation
+
+The block example uses width 576, feed-forward width 1536, nine query heads,
+three key/value heads, and head dimension 64. It exercises RMSNorm, the query /
+key / value projections, RoPE, causal grouped-query attention, output projection,
+SwiGLU, and both residual additions through the normal model API.
+
+Weights and activations are float32; the model's existing KV cache uses float16.
+The test uses a **16-position cache**, compares every block output and cache
+against CPU, and checks that writes leave the prefix and suffix outside the
+updated positions unchanged. Decode positions are a bound symbolic variable,
+so JIT replay must use the new position rather than the capture-time value.
+The final cache slot and reuse from position zero are checked too. The jump to
+the final slot is a bounds test, with the intervening entries left zero.
+
+Two compiler details make this possible. Scheduling dependencies carried by
+`AFTER` must not be mistaken for numerical dependencies when bounding indices.
+Also, a scalar reduction accumulator can be initialized inside nested loops if
+those loops are guaranteed to execute and the initialization is unconditional.
+Conditional or possibly empty initialization paths are rejected.
+
+This validates one block with random weights and a short context. It does not
+validate pretrained model quality, all layers together, embedding lookup, the
+vocabulary projection, or longer contexts. The scalar single-tile implementation
+also remains slow: block timings include host copies, compilation when needed,
+and context switches, and must not be quoted as full-model generation speed.
 
 ## Validation and debugging
 
@@ -201,9 +246,9 @@ timeout does not establish correctness. Use the existing
 
 ## Work toward LLM-scale execution
 
-1. Validate a complete small transformer block, including normalization, RoPE,
-   attention, and feed-forward projections. Extend matrix lowering for fused
-   epilogues and batches, and handle embedding gathers and KV-cache updates.
+1. Load a small pretrained model, support its embedding lookup and vocabulary
+   projection, and compare logits across all layers against CPU. Generate tokens
+   with a short context before extending cache capacity and prompt length.
 2. Map work to multiple compute tiles and use AIE vector/matrix instructions,
    especially bfloat16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while

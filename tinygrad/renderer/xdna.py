@@ -13,8 +13,8 @@ MAX_PACKET_BYTES = 16384
 def affine_stride(idx:UOp, r:UOp) -> int:
   if idx is r: return 1
   # Nested ranges carry AFTER dependencies on outer loops for scheduling. Their
-  # values remain independent when their bounds are constant.
-  if idx.op is Ops.RANGE and idx.src[0].vmin == idx.src[0].vmax: return 0
+  # values remain independent when only the scheduling dependency mentions r.
+  if idx.op is Ops.RANGE and r not in idx.src[0].without_after.backward_slice: return 0
   if idx.op is Ops.AFTER: return affine_stride(idx.src[0], r)
   if r not in idx.backward_slice: return 0
   if idx.op in (Ops.ADD, Ops.SUB):
@@ -33,8 +33,8 @@ def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, in
   """Bound argument windows for independent outer-loop iterations. Units are bytes.
 
   A contiguous envelope may include unused elements; copying those in preserves
-  masked stores. Reject non-affine accesses and loop-carried state rather than
-  guessing that a reduction can be split.
+  masked stores. Non-affine accesses retain their whole bounded window. Reject
+  loop-carried state rather than guessing that a reduction can be split.
   """
   fail = "XDNA kernel needs DMA tiling beyond the supported independent affine outer loop"
   if not (ranges:=[u for u in uops if u.op is Ops.RANGE]): raise NotImplementedError(fail)
@@ -42,23 +42,25 @@ def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, in
   if r.dtype != dtypes.int32 or r.src[0].vmin != r.src[0].vmax: raise NotImplementedError(fail)
   trips = int(r.src[0].vmax)
   if not 0 < trips < 2**31: raise NotImplementedError(fail)
-  active, entered, depth = False, False, 0
+  active, entered = False, False
+  controls:list[UOp] = []
   outer_buffers:set[UOp] = set()
   initialized:set[UOp] = set()
   for u in uops:
     if u.op is Ops.CALL: raise NotImplementedError(fail)
     if u.op is Ops.INDEX and u.addrspace == AddrSpace.GLOBAL and u.src[0].op is not Ops.PARAM: raise NotImplementedError(fail)
-    if u.op in (Ops.RANGE, Ops.IF): depth += 1
-    if u.op in (Ops.END, Ops.ENDIF): depth -= 1
+    if u.op in (Ops.RANGE, Ops.IF): controls.append(u)
+    if u.op in (Ops.END, Ops.ENDIF): controls.pop()
     if u is r: active, entered = True, True
     if u.op is Ops.END and r in u.src[1:]: active = False
     if u.op is Ops.BACKEDGE: raise NotImplementedError(fail)
     if u.op is Ops.BUFFER and not entered: outer_buffers.add(u)
     if u.op in (Ops.LOAD, Ops.STORE) and (buf:=u.src[0].buf_uop) in outer_buffers:
       # A scalar accumulator declared outside the loop is safe only when every
-      # iteration initializes it unconditionally before any read. Its update
-      # may then occur inside a nested reduction loop.
-      if (u.op is Ops.STORE and active and depth == 1 and buf.max_numel() == 1 and u.src[0].dtype == buf.dtype and
+      # iteration initializes it unconditionally before any read. Positive-trip
+      # nested loops also guarantee initialization; conditional/empty ones don't.
+      if (u.op is Ops.STORE and active and all(c.op is Ops.RANGE and c.src[0].vmin > 0 for c in controls) and
+          buf.max_numel() == 1 and u.src[0].dtype == buf.dtype and
           u.src[0].op is Ops.INDEX and u.src[0].src[1].vmin == u.src[0].src[1].vmax == 0): initialized.add(buf)
       if buf not in initialized: raise NotImplementedError(fail)
     if u.op is Ops.STORE and not active: raise NotImplementedError(fail)
@@ -71,12 +73,17 @@ def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, in
       windows[p] = (0, 0, full)
       continue
     bounds = []
-    for a in accesses:
-      idx = a.src[1]
-      stride = affine_stride(idx, r)
-      if stride < 0: raise NotImplementedError(fail)
-      at_zero = idx.substitute({r:r.const_like(0)}).simplify()
-      bounds.append((stride, int(at_zero.vmin), int(at_zero.vmax)+a.max_numel()))
+    try:
+      for a in accesses:
+        idx = a.src[1]
+        stride = affine_stride(idx, r)
+        if stride < 0: raise NotImplementedError(fail)
+        at_zero = idx.substitute({r:r.const_like(0)}).simplify()
+        bounds.append((stride, int(at_zero.vmin), int(at_zero.vmax)+a.max_numel()))
+    except NotImplementedError:
+      # A bounded non-affine view (e.g. shared GQA heads) can retain its entire
+      # access window while other arguments stream. Never guess its stride.
+      bounds = [(0,int(a.src[1].vmin),int(a.src[1].vmax)+a.max_numel()) for a in accesses]
     if len({b[0] for b in bounds}) != 1: raise NotImplementedError(fail)
     stride, base, end = bounds[0][0], min(b[1] for b in bounds), max(b[2] for b in bounds)
     windows[p] = (base*p.dtype.itemsize, stride*p.dtype.itemsize, (end-base)*p.dtype.itemsize)

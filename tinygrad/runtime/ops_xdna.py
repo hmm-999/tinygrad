@@ -5,7 +5,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
-from tinygrad.renderer.xdna_gemm import gemm_layout, validate_gemm
+from tinygrad.renderer.xdna_gemm import gemm_layout, reduction_tiles, validate_gemm
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
 
@@ -89,7 +89,7 @@ class XDNAProgram(Program['XDNADevice']):
 
   def _gemm(self, args, wait, timeout):
     g = self.meta['gemm']
-    m,n,k = g['shape']
+    m,n,_ = g['shape']
     tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'])
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
@@ -98,12 +98,11 @@ class XDNAProgram(Program['XDNADevice']):
     for row in range(0,m,tm):
       for col in range(0,n,tn):
         rows,cols = min(tm,m-row),min(tn,n-col)
-        for reduction in range(0,k,tk):
-          depth = min(tk,k-reduction)
+        for ashift,bshift,depth,reset in reduction_tiles(g,tk):
           packet = bytearray(size)
-          struct.pack_into('<4I',packet,0,rows,cols,depth,int(reduction == 0))
-          pack_rectangle(packet,aoff,a+4*(abase+row*am+reduction*ak),rows,depth,am,ak,tk)
-          pack_rectangle(packet,boff,b+4*(bbase+reduction*bk+col*bn),depth,cols,bk,bn,tn)
+          struct.pack_into('<4I',packet,0,rows,cols,depth,int(reset))
+          pack_rectangle(packet,aoff,a+4*(abase+row*am+ashift),rows,depth,am,ak,tk)
+          pack_rectangle(packet,boff,b+4*(bbase+bshift+col*bn),depth,cols,bk,bn,tn)
           self.dev.packet_in.write(packet)
           self.dev.packet_out.write(b'\xa5'*size)
           start = time.perf_counter()

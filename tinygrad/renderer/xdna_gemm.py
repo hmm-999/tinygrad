@@ -1,7 +1,7 @@
 """Recognize scalar float32 matmuls and generate a bounded streaming tile kernel."""
 import itertools, json
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import round_up
+from tinygrad.helpers import prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 def gemm_layout(shape):
@@ -14,7 +14,8 @@ def gemm_layout(shape):
 def validate_gemm(meta):
   if set(meta) != {'gemm','params','size'}: raise ValueError('invalid XDNA GEMM metadata')
   g, params = meta['gemm'], meta['params']
-  if not isinstance(g,dict) or set(g) != {'shape','roles','strides','bases'}: raise ValueError('invalid GEMM plan')
+  if not isinstance(g,dict) or set(g) not in ({'shape','roles','strides','bases'}, {'shape','roles','strides','bases','k_axes'}):
+    raise ValueError('invalid GEMM plan')
   def integers(v, length, low=0):
     return isinstance(v,list) and len(v) == length and all(type(x) is int and low <= x < 2**31 for x in v)
   if not integers(g['shape'],3,1) or not integers(g['roles'],3) or set(g['roles']) != {0,1,2}: raise ValueError('invalid GEMM dimensions')
@@ -28,9 +29,25 @@ def validate_gemm(meta):
     if type(p['buffer_size']) is not int or p['buffer_size'] <= 0 or p['buffer_size']%4: raise ValueError('invalid GEMM storage size')
     if p['scalar'] is not False or p['write'] is not (i == c): raise ValueError('invalid GEMM argument flags')
   m,n,k = g['shape']
+  axes = reduction_axes(g)
+  if (not isinstance(axes,list) or not axes or not all(integers(s,3) and s[0] > 0 for s in axes) or
+      prod(s[0] for s in axes) != k or axes[-1][1:] != [g['strides'][0][1],g['strides'][1][0]]):
+    raise ValueError('invalid GEMM reduction axes')
   if params[c]['buffer_size'] != m*n*4: raise ValueError('invalid GEMM output size')
-  for role,shape,base,strides in zip((a,b),((m,k),(k,n)),g['bases'],g['strides']):
-    if (base+sum((d-1)*s for d,s in zip(shape,strides))+1)*4 > params[role]['buffer_size']: raise ValueError('GEMM access outside buffer')
+  for i,(role,dim,stride,base) in enumerate(zip((a,b),(m,n),(g['strides'][0][0],g['strides'][1][1]),g['bases'])):
+    if (base+(dim-1)*stride+sum((d-1)*s[i] for d,*s in axes)+1)*4 > params[role]['buffer_size']:
+      raise ValueError('GEMM access outside buffer')
+
+def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],g['strides'][1][0]]])
+
+def reduction_tiles(g, tk):
+  axes = reduction_axes(g)
+  for indices in itertools.product(*(range(d) for d,_,_ in axes[:-1])):
+    a = sum(i*s[1] for i,s in zip(indices,axes))
+    b = sum(i*s[2] for i,s in zip(indices,axes))
+    depth,ak,bk = axes[-1]
+    for k in range(0,depth,tk):
+      yield a+k*ak,b+k*bk,min(tk,depth-k),not any(indices) and k == 0
 
 def match_gemm(uops:list[UOp]):
   # Import here to keep the generic renderer independent of this specialization.
@@ -40,7 +57,7 @@ def match_gemm(uops:list[UOp]):
   ranges = [u for u in uops if u.op is Ops.RANGE]
   stores = [u for u in uops if u.op is Ops.STORE]
   loads = [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.GLOBAL]
-  if len(params) != 3 or len(buffers) != 1 or len(ranges) not in (2,3) or len(stores) != 3 or len(loads) != 2: return None
+  if len(params) != 3 or len(buffers) != 1 or len(ranges) < 2 or len(stores) != 3 or len(loads) != 2: return None
   if any(p.addrspace != AddrSpace.GLOBAL or p.dtype != dtypes.float32 for p in params): return None
   acc = buffers[0]
   if acc.dtype != dtypes.float32 or acc.addrspace != AddrSpace.REG or acc.max_numel() != 1: return None
@@ -63,16 +80,18 @@ def match_gemm(uops:list[UOp]):
   if output.src[0].op is not Ops.INDEX or (c:=output.src[0].src[0]) not in params: return None
   if c in (l.src[0].src[0] for l in loads): return None
   # Check the lexical loop structure, including accumulator reset and final store.
-  stack = []
+  stack, outers = [], []
   for u in uops:
     if u.op is Ops.RANGE: stack.append(u)
-    if u is init or u is output or u is output.src[1]:
-      if stack != ranges[:-1]: return None
+    if u is init: outers = stack.copy()
+    if u is output or u is output.src[1]:
+      if stack != outers: return None
     if (u is update or u is read) and stack != ranges: return None
     if u.op is Ops.END:
       if len(u.src) != 2 or not stack or stack.pop() is not u.src[1]: return None
-  if stack: return None
-  red, outers = ranges[-1], ranges[:-1]
+  if stack or len(outers) not in (1,2) or ranges[:len(outers)] != outers or len(outers) == len(ranges): return None
+  reds = ranges[len(outers):]
+  red = reds[-1]
   bounds = {r:int(r.src[0].vmax) for r in ranges}
   def affine(idx):
     coeffs = {r:affine_stride(idx,r) for r in ranges}
@@ -87,13 +106,14 @@ def match_gemm(uops:list[UOp]):
       abase, ass = affine(la.src[0].src[1])
       bbase, bs = affine(lb.src[0].src[1])
       for mr,nr in ([(outers[0],outers[1]),(outers[1],outers[0])] if len(outers) == 2 else [(None,outers[0]),(outers[0],None)]):
-        m,n,k = bounds[mr] if mr is not None else 1,bounds[nr] if nr is not None else 1,bounds[red]
-        if cbase or cs[red] or (mr is not None and cs[mr] != n) or (nr is not None and cs[nr] != 1): continue
+        m,n,k = bounds[mr] if mr is not None else 1,bounds[nr] if nr is not None else 1,prod(bounds[r] for r in reds)
+        if cbase or any(cs[r] for r in reds) or (mr is not None and cs[mr] != n) or (nr is not None and cs[nr] != 1): continue
         if (nr is not None and ass[nr]) or (mr is not None and bs[mr]): continue
         meta = {'gemm':{'shape':[m,n,k], 'roles':[params.index(p) for p in (a,b,c)],
                         'strides':[[ass.get(mr,0),ass[red]],[bs[red],bs.get(nr,0)]], 'bases':[abase,bbase]},
                 'params':[{'buffer_size':p.max_numel()*4,'scalar':False,'write':p is c} for p in params],
                 'size':gemm_layout((m,n,k))[-1]}
+        if len(reds) > 1: meta['gemm']['k_axes'] = [[bounds[r],ass[r],bs[r]] for r in reds]
         validate_gemm(meta)
         return meta
   except (NotImplementedError,ValueError): return None

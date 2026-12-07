@@ -1,4 +1,4 @@
-"""Direct driver probe, streamed matrix multiplication, and NPU training. See docs/developer/xdna.md."""
+"""Direct driver probe, matrix and transformer validation, and NPU training. See docs/developer/xdna.md."""
 import argparse
 from tinygrad.runtime.support.xdna import XDNA, Firmware, Clocks
 
@@ -63,16 +63,59 @@ def matmul():
     tm,tn,tk,_,_,size = gemm_layout((m,n,k))
     submissions = ((m+tm-1)//tm)*((n+tn-1)//tn)*((k+tk-1)//tk)
     print(f'[{m},{k}] @ [{k},{n}]: PASS, {elapsed:.3f}s replay incl. staging/readback, '
-          f'{submissions} submissions, {size} byte packets, max error {np.max(np.abs(actual-reference)):.3g}',flush=True)
+          f'{submissions} matrix submissions, {size} byte packets, max error {np.max(np.abs(actual-reference)):.3g}',flush=True)
+
+def transformer():
+  """Check the existing transformer implementation, using identical random CPU/NPU weights."""
+  import time
+  import numpy as np
+  from tinygrad import Tensor, TinyJit, UOp, Context
+  from tinygrad.llm.model import TransformerBlock, TransformerConfig
+  from tinygrad.nn.state import get_state_dict
+  cfg = TransformerConfig(num_blocks=1,dim=576,hidden_dim=1536,n_heads=9,n_kv_heads=3,norm_eps=1e-5,vocab_size=49152,
+                          head_dim=64,rope_theta=100000.,rope_dim=64,v_head_dim=64,max_context=16)
+  rng = np.random.default_rng(29)
+  with Context(DEV='CPU'):
+    cpu = TransformerBlock(cfg)
+    weights = {n:(rng.uniform(0.8,1.2,v.shape) if v.ndim == 1 else rng.normal(size=v.shape)/np.sqrt(v.shape[-1])).astype(np.float32)
+               for n,v in get_state_dict(cpu).items()}
+    for n,v in get_state_dict(cpu).items(): v.replace(Tensor(weights[n],device='CPU')).realize()
+  with Context(DEV='XDNA'):
+    npu = TransformerBlock(cfg)
+    for n,v in get_state_dict(npu).items(): v.replace(Tensor(weights[n],device='XDNA')).realize()
+  @TinyJit
+  def decode(x,pos): return npu(x,(pos,))[0].realize()
+
+  # Includes JIT capture/replay, the final cache slot, and reuse from position 0.
+  # The gap before slot 15 remains zero on both devices; it is a bounds test.
+  previous = np.zeros((2,1,3,16,64),dtype=np.float16)
+  for pos,tokens in ((0,4),(4,1),(5,1),(6,1),(7,1),(15,1),(0,4)):
+    a = rng.normal(size=(1,tokens,576)).astype(np.float32)
+    with Context(DEV='CPU'): expected = cpu(Tensor(a,device='CPU'),(pos,))[0].numpy()
+    with Context(DEV='XDNA'):
+      x = Tensor(a,device='XDNA').realize()
+      start = time.perf_counter()
+      actual = (npu(x,(pos,))[0] if tokens != 1 else decode(x,UOp.variable('pos',0,15).bind(pos))).numpy()
+      elapsed = time.perf_counter()-start
+      cache = npu.cache_kv.numpy()
+    np.testing.assert_allclose(actual,expected,rtol=3e-4,atol=3e-4,equal_nan=False)
+    np.testing.assert_allclose(cache,cpu.cache_kv.numpy(),rtol=1e-3,atol=1e-3,equal_nan=False)
+    np.testing.assert_array_equal(cache[:,:,:,:pos],previous[:,:,:,:pos])
+    np.testing.assert_array_equal(cache[:,:,:,pos+tokens:],previous[:,:,:,pos+tokens:])
+    previous = cache.copy()
+    print(f'block position {pos:2d}, {tokens} token(s): PASS, {elapsed:.3f}s incl. compile/staging/readback, '
+          f'max error {np.max(np.abs(actual-expected)):.3g}; KV cache PASS',flush=True)
 
 if __name__ == '__main__':
   parser = argparse.ArgumentParser(description=__doc__)
   mode = parser.add_mutually_exclusive_group()
   mode.add_argument('--probe', action='store_true', help='query the driver without compiling a kernel')
   mode.add_argument('--matmul', action='store_true', help='validate streamed model-sized matrix multiplication')
+  mode.add_argument('--transformer', action='store_true', help='validate a complete transformer block and KV-cache decode against CPU')
   parser.add_argument('--steps', type=int, default=200)
   args = parser.parse_args()
   if args.steps < 1: parser.error('--steps must be positive')
   if args.probe: probe()
   elif args.matmul: matmul()
+  elif args.transformer: transformer()
   else: train(args.steps)
