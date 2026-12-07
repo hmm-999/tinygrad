@@ -6,6 +6,7 @@ from tinygrad.helpers import prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import gemm_layout, reduction_tiles, validate_gemm
+from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
 
@@ -14,6 +15,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'gather' in meta:
+    validate_gather(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'gemm' in meta:
     validate_gemm(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -61,6 +65,7 @@ class XDNAProgram(Program['XDNADevice']):
           if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
       if 'gemm' in self.meta: return self._gemm(args,wait,timeout)
+      if 'gather' in self.meta: return self._gather(args,wait,timeout)
       trips, chunk = self.meta['tiles']
       elapsed = 0.0
       for tile_start in range(0, trips, chunk):
@@ -86,6 +91,37 @@ class XDNAProgram(Program['XDNADevice']):
         result = out.read(len(packet))
         for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
       return elapsed if wait else None
+
+  def _gather(self, args, wait, timeout):
+    g = self.meta['gather']
+    tokens,vocab,width = g['shape']
+    tm,tn,size = gather_layout(g['shape'])
+    out,ids,table = (args[i] for i in g['roles'])
+    elapsed = 0.0
+    def dispatch(packet):
+      self.dev.packet_in.write(packet)
+      self.dev.packet_out.write(b'\xa5'*size)
+      start = time.perf_counter()
+      self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
+      return time.perf_counter()-start
+    for token in range(0,tokens,tm):
+      rows = min(tm,tokens-token)
+      packet = bytearray(size)
+      struct.pack_into('<3I',packet,0,0,rows,0)
+      packet[64:64+rows*4] = ctypes.string_at(ids+token*4,rows*4)
+      elapsed += dispatch(packet)
+      requested = struct.unpack('<'+'i'*rows,self.dev.packet_out.read(rows*4))
+      if any(r < -1 or r >= vocab for r in requested): raise RuntimeError('invalid XDNA gather row request')
+      for col in range(0,width,tn):
+        cols = min(tn,width-col)
+        packet = bytearray(size)
+        struct.pack_into('<3I',packet,0,1,rows,cols)
+        for i,row in enumerate(requested):
+          if row >= 0: packet[128+i*tn*4:128+(i*tn+cols)*4] = ctypes.string_at(table+(row*width+col)*4,cols*4)
+        elapsed += dispatch(packet)
+        result = self.dev.packet_out.read(tm*tn*4)
+        for i in range(rows): ctypes.memmove(out+((token+i)*width+col)*4,result[i*tn*4:(i*tn+cols)*4],cols*4)
+    return elapsed if wait else None
 
   def _gemm(self, args, wait, timeout):
     g = self.meta['gemm']

@@ -1220,7 +1220,8 @@ class Transformer:
     self.prefill_jit = TinyJit(self.forward)
     self.rollout_jit = TinyJit(self.forward)
 
-  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
+  def logits(self, tokens:Tensor, *start_pos:int|UOp) -> Tensor:
+    """Update the KV cache and return unsampled logits for the last input token."""
     x = self.token_embd(t:=tokens.to(self.token_embd.weight.device)).float()  # (B, T, D)
     if hasattr(self, 'token_embd_norm'): x = self.token_embd_norm(x)
     if (hc:=self.config.hc) is not None: x = x.unsqueeze(2).expand(*x.shape[:2], hc.count, x.shape[-1]).contiguous()
@@ -1235,6 +1236,10 @@ class Transformer:
     if (cap:=self.config.logit_softcap): logits = (logits / cap).tanh() * cap
     # mask instead of slicing so argmax keeps a splittable width
     if (pad:=logits.shape[-1] - self.config.vocab_size): logits = logits[:, :self.config.vocab_size].pad((None, (0, pad)), value=float("-inf"))
+    return logits
+
+  def forward(self, tokens:Tensor, temperature:Tensor, *start_pos:int|UOp) -> Tensor:
+    logits = self.logits(tokens, *start_pos)
     # Gumbel-max trick: argmax(logits/temp - log(-log(uniform))) is equivalent to sampling from softmax(logits/temp)
     return (logits / temperature.maximum(1e-12) - (Tensor.rand_like(logits).maximum(1e-12).log().neg()).log()).argmax(-1, keepdim=True)
 
@@ -1447,7 +1452,8 @@ class Transformer:
               realize=bool(getenv("REALIZE", 0)), shard:int=1) -> tuple[Transformer, dict]:
     path = pathlib.Path(path)
     cfg = json.loads((path/'config.json').read_text())
-    assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf only supports glm-dsa checkpoints"
+    if cfg['architectures'] == ['LlamaForCausalLM']: return Transformer._from_hf_llama(path,cfg,max_context,realize,shard)
+    assert cfg['architectures'][0] == 'GlmMoeDsaForCausalLM', "from_hf supports Llama and glm-dsa checkpoints"
     assert shard >= 1 and cfg['num_attention_heads'] % shard == 0, "tensor parallel must divide the attention heads"
     devices = tuple(Device.canonicalize(f'{Device.DEFAULT}:{i}') for i in range(shard))
     hf_names = {'token_embd.weight': 'model.embed_tokens.weight', 'output_norm.weight': 'model.norm.weight', 'output.weight': 'lm_head.weight',
@@ -1520,6 +1526,38 @@ class Transformer:
       Tensor.realize(*packed)
       for s, data in zip(params, packed): s.replace(data.bitcast(s.dtype))
     return model, cfg
+
+  @staticmethod
+  def _from_hf_llama(path:pathlib.Path, cfg:dict, max_context:int|None, realize:bool, shard:int) -> tuple[Transformer,dict]:
+    if shard != 1: raise NotImplementedError('HF Llama loading currently supports one device')
+    if (cfg.get('hidden_act','silu') != 'silu' or cfg.get('mlp_bias',False) or cfg.get('rope_scaling') or cfg.get('rope_parameters') or
+        cfg.get('sliding_window') or
+        cfg.get('quantization_config') or cfg.get('partial_rotary_factor',1) != 1):
+      raise NotImplementedError('HF Llama loading requires dense SiLU weights and unscaled full-head RoPE')
+    dim,heads = cfg['hidden_size'],cfg['num_attention_heads']
+    kv_heads = cfg.get('num_key_value_heads',heads)
+    if min(dim,heads,kv_heads) < 1 or dim % heads or heads % kv_heads: raise ValueError('invalid Llama head dimensions')
+    hd = cfg.get('head_dim',dim//heads)
+    if hd < 2 or hd % 2: raise ValueError('RoPE requires an even positive head dimension')
+    context = min(max_context,cfg['max_position_embeddings']) if max_context is not None else cfg['max_position_embeddings']
+    if context < 1: raise ValueError('max_context must be positive')
+    config = TransformerConfig(num_blocks=cfg['num_hidden_layers'],dim=dim,hidden_dim=cfg['intermediate_size'],
+      n_heads=heads,n_kv_heads=kv_heads,norm_eps=cfg['rms_norm_eps'],vocab_size=cfg['vocab_size'],head_dim=hd,v_head_dim=hd,
+      rope_theta=cfg.get('rope_theta',10000.),rope_dim=hd,max_context=context,qkv_bias=cfg.get('attention_bias',False),
+      attn_output_bias=cfg.get('attention_bias',False),rope_interleave=cfg.get('rope_interleaved',False))
+    names:dict[str,str|list[str]] = {'token_embd.weight':'model.embed_tokens.weight',
+                                  'output_norm.weight':'model.norm.weight','output.weight':'lm_head.weight'}
+    for layer in range(config.num_blocks):
+      local = {'attn_norm.weight':'input_layernorm.weight','ffn_norm.weight':'post_attention_layernorm.weight'}
+      for dst,src in (('q','q'),('k','k'),('v','v'),('output','o')):
+        for suffix in (('weight','bias') if config.qkv_bias else ('weight',)): local[f'attn_{dst}.{suffix}'] = f'self_attn.{src}_proj.{suffix}'
+      local.update({f'ffn_{p}.weight':f'mlp.{p}_proj.weight' for p in ('gate','up','down')})
+      names.update({f'blk.{layer}.{k}':f'model.layers.{layer}.{v}' for k,v in local.items()})
+    state = hf_load(path,(Device.DEFAULT,),names,{})
+    if cfg.get('tie_word_embeddings',False): state['output.weight'] = state['token_embd.weight']
+    model = Transformer(config)
+    nn.state.load_state_dict(model,state,verbose=False,consume=True,realize=realize)
+    return model,cfg
 
   def warmup(self, prefill:int=1):
     for i in range(2): list(zip(range(2), self.generate([i if prefill > 1 else 0] * max(prefill, 1))))

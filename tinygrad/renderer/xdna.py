@@ -5,6 +5,7 @@ from tinygrad.helpers import Target, round_up
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer
 from tinygrad.renderer.xdna_gemm import match_gemm, render_gemm
+from tinygrad.renderer.xdna_gather import match_gather, render_gather
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -190,6 +191,7 @@ class XDNARenderer(ClangRenderer):
   def render(self, uops:list[UOp]) -> str:
     if any(u.dtype == dtypes.float64 for u in uops): raise NotImplementedError("XDNA float64 arithmetic is unsupported")
     total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
+    if total > MAX_PACKET_BYTES and (gather:=match_gather(uops)) is not None: return render_gather(gather)
     if total > MAX_PACKET_BYTES and (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
     self.tiling = affine_tiles(uops) if total > MAX_PACKET_BYTES else None
     return super().render(uops)

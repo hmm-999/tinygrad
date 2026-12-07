@@ -4,6 +4,22 @@ from tinygrad.llm.tokenizer import SimpleTokenizer
 from tinygrad.helpers import fetch
 
 class TestLLMTokenizer(unittest.TestCase):
+  def test_explicit_bpe_merge_order(self):
+    vocab = {'a':0,'b':1,'c':2,'ab':3,'bc':4,'abc':5}
+    merges = [('b','c'),('a','b')]
+    tok = SimpleTokenizer(vocab,{},preset='smollm',merges=merges)
+    self._test_coding(tok,'abc',[0,4])
+    tok = SimpleTokenizer(vocab,{},preset='smollm',merges=merges,ignore_merges=True)
+    self._test_coding(tok,'abc',[5])
+
+  def test_hf_merge_formats(self):
+    with tempfile.TemporaryDirectory() as folder:
+      path = pathlib.Path(folder)
+      (path/'config.json').write_text('{}')
+      for merges in ([['b','c'],['a','b']],['b c','a b']):
+        (path/'tokenizer.json').write_text(json.dumps({'model':{'vocab':{'a':0,'b':1,'c':2,'ab':3,'bc':4,'abc':5},'merges':merges}}))
+        self._test_coding(SimpleTokenizer.from_hf(path,preset='smollm'),'abc',[0,4])
+
   @functools.cached_property
   def llama_tok(self):
     # from https://github.com/tinygrad/tinygrad/blob/e0106b6b257ebc003eb3694144e3e198f7d8cc37/examples/llama3.py#L14
@@ -114,14 +130,15 @@ class TestLLMTokenizer(unittest.TestCase):
       added = [dict(content=t, id=i, special=i != 9) for t, i in (("[gMASK]", 5), ("<eos>", 6), ("<eot>", 7), ("<eom>", 8), ("hello world", 9))]
       (path / "tokenizer.json").write_text(json.dumps(dict(model=dict(vocab=vocab), added_tokens=added)))
       (path / "config.json").write_text(json.dumps(dict(eos_token_id=[6, 7, 8])))
-      for preset in ("glm4", "llama3", "tekken"):
+      for preset in ("glm4", "llama3", "tekken", "smollm"):
         with self.subTest(preset=preset):
           tok = SimpleTokenizer.from_hf(str(path), preset=preset)
           self.assertEqual(tok.preset, preset)
           self._test_coding(tok, "hi hi!", [2, 3, 2, 4])
           self._test_coding(tok, "h!i", [0, 4, 1])
           self._test_coding(tok, "hi [gMASK]hello world!<eos>", [2, 3, 5, 9, 4, 6])
-          self._test_coding(tok, "123", [10, 11, 12] if preset == "tekken" else [13])
+          self._test_coding(tok, "123", [10, 11, 12] if preset in ("tekken","smollm") else [13])
+          if preset == 'smollm': self._test_coding(tok, ' 123', [3,10,11,12])
           self.assertEqual((tok.eos_id, tok.eot_id, tok.eom_id), (6, 7, 8))
           self.assertEqual([tok.is_end(i) for i in range(5, 10)], [False, True, True, True, False])
 

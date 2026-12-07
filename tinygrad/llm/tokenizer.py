@@ -3,10 +3,11 @@ from tinygrad.helpers import partition
 
 class SimpleTokenizer:
   def __init__(self, normal_tokens:dict[str, int], special_tokens:dict[str, int], preset:str="llama3",
-               bos_id:int|None=None, add_bos:bool=True, eos_id:int=0, eot_id:int|None=None, eom_id:int|None=None, chat_template:str|None=None):
+               bos_id:int|None=None, add_bos:bool=True, eos_id:int=0, eot_id:int|None=None, eom_id:int|None=None, chat_template:str|None=None,
+               merges:list[tuple[str,str]]|None=None, ignore_merges:bool=False):
     marks = preset in (qwen_next:=("qwen35", "qwen35moe", "qwen4"))
     preset = {**dict.fromkeys(qwen_next, "qwen2"),"minimax-m2":"gpt-4o","inkling2":"gpt-4o","deepseek-v3":"joyai-llm"}.get(preset, preset)
-    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","kimi-k2","tekken","glm4","gpt-4o","joyai-llm","bailingmoe2"):
+    if preset not in ("llama3","llama-v3","llama-bpe","qwen2","olmo","smollm","kimi-k2","tekken","glm4","gpt-4o","joyai-llm","bailingmoe2"):
       raise ValueError(f"Invalid tokenizer preset '{preset}'")
     # https://github.com/openai/gpt-2/blob/9b63575ef42771a015060c964af2c3da4cf7c8ab/src/encoder.py#L9
     bs = [*range(33, 127), *range(161, 173), *range(174, 256)]  # bytes that map to themselves
@@ -24,7 +25,7 @@ class SimpleTokenizer:
     r_ws, r_p_N, r_p_L = r"\t\n\x0b\x0c\r\x85" + ucat_range("Z"), ucat_range("N"), ucat_range(("L", "M") if marks else "L")
     contr, r_l, r_n = "(?i:'s|'t|'re|'ve|'m|'ll|'d)", f"[^\\r\\n{r_p_N}{r_p_L}]?", f"[{r_p_N}]" if preset == "tekken" else f"[{r_p_N}]{{1,3}}"
     r_p, r_w, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n]*", f"{contr}|{r_l}[{r_p_L}]+", f"[{r_ws}]*[\\r\\n]+|[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
-    if preset == "olmo":
+    if preset in ("olmo","smollm"):
       r_w, r_n = f"'s|'t|'re|'ve|'m|'ll|'d| ?[{r_p_L}]+", f" ?[{r_p_N}]+"
       r_p, r_t = f" ?[^{r_ws}{r_p_N}{r_p_L}]+", f"[{r_ws}]+(?![^{r_ws}])|[{r_ws}]+"
     if preset in ("tekken", "gpt-4o", "kimi-k2"):
@@ -33,6 +34,8 @@ class SimpleTokenizer:
       r_w = f"{r_l}[{r_up}]*[{r_lo}]+{sfx}|{r_l}[{r_up}]+[{r_lo}]*{sfx}"
       if preset != "kimi-k2": r_p = f" ?[^{r_ws}{r_p_N}{r_p_L}]+[\\r\\n/]*"
     self._pre_split = None
+    # SmolLM's tokenizer.json applies Digits(individual_digits=True) before ByteLevel.
+    if preset == "smollm": self._pre_split = re.compile(f"([{r_p_N}])")
     if preset == "joyai-llm":
       r_ps = ucat_range(("P", "S"))
       r_p, r_w = f" ?[{r_ps}]+[\\r\\n]*", f"[{re.escape(string.punctuation)}][A-Za-z]+|[^\\r\\n{r_p_L}{r_ps}]?[{r_p_L}{ucat_range('M')}]+"
@@ -42,6 +45,9 @@ class SimpleTokenizer:
     self._split_to_sentence = re.compile("|".join(re.escape(tok) for tok in special_tokens.keys()) if special_tokens else r"(?!)")
 
     self._normal_tokens = {bytes(self._byte_decoder[c] for c in tok): tid for tok, tid in normal_tokens.items()}
+    self._merge_ranks = ({tuple(bytes(self._byte_decoder[c] for c in t) for t in pair):i for i,pair in enumerate(merges)}
+                        if merges is not None else None)
+    self._ignore_merges = ignore_merges
     self._special_tokens = special_tokens
     self._tok2bytes = {tid: tok for tok, tid in self._normal_tokens.items()} | {tid: tok.encode() for tok, tid in self._special_tokens.items()}
     self.preset, self.chat_template = preset, chat_template
@@ -65,19 +71,23 @@ class SimpleTokenizer:
     tok_cfg = json.loads((path / "tokenizer_config.json").read_text()) if (path / "tokenizer_config.json").exists() else {}
     added = {t["content"]: t["id"] for t in tok.get("added_tokens", [])}
     vocab = tok["model"]["vocab"]
+    merges = tok['model'].get('merges')
     eos = cfg.get("eos_token_id", 0)
     eos = eos if isinstance(eos, list) else [eos]
     return SimpleTokenizer({t: i for t, i in vocab.items() if t not in added}, added, preset,
       bos_id=vocab.get(tok_cfg.get("bos_token")), eos_id=eos[0],
       eot_id=eos[1] if len(eos) > 1 else None, eom_id=eos[2] if len(eos) > 2 else None,
-      chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"))
+      chat_template=template.read_text() if (template:=path / "chat_template.jinja").exists() else tok_cfg.get("chat_template"),
+      merges=[tuple(pair.split(' ') if isinstance(pair,str) else pair) for pair in merges] if merges is not None else None,
+      ignore_merges=tok['model'].get('ignore_merges',False))
 
   def _encode_word(self, word:bytes) -> list[int]:
-    if (early_token:=self._normal_tokens.get(word)) is not None: return [early_token]
+    if (self._merge_ranks is None or self._ignore_merges) and (early_token:=self._normal_tokens.get(word)) is not None: return [early_token]
     parts = [bytes([b]) for b in word]
     # greedily merge any parts that we can
     while True:
-      i = min([(sys.maxsize, -1)] + [(self._normal_tokens.get(parts[j]+parts[j+1], sys.maxsize), j) for j in range(len(parts)-1)])[1]
+      i = min([(sys.maxsize, -1)] + [((self._normal_tokens.get(parts[j]+parts[j+1], sys.maxsize) if self._merge_ranks is None else
+                                     self._merge_ranks.get((parts[j],parts[j+1]),sys.maxsize)), j) for j in range(len(parts)-1)])[1]
       if i == -1: break
       parts[i:i+2] = [parts[i] + parts[i+1]]
     try: return [self._normal_tokens[p] for p in parts]

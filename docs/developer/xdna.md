@@ -7,9 +7,11 @@ scheduler, compilation, staging copies, and command submission.
 
 This backend is experimental. It implements a general UOp renderer, compiler,
 allocator, device, synchronous program execution, and TinyJit replay. It currently
-uses one compute tile and has conservative memory and operation limits. Running
-a complete pretrained LLM remains outside its validated coverage. A complete
-SmolLM2-sized transformer block, including cached decoding, is validated below.
+uses one compute tile and has conservative memory and operation limits. It can
+run the complete pretrained SmolLM2-135M-Instruct model with a short context,
+including embedding lookup, all 30 transformer layers, and the vocabulary head.
+This is a correctness milestone; scalar execution and synchronous staging remain
+far too slow for interactive chat.
 
 ## Run it
 
@@ -30,6 +32,7 @@ DEV=XDNA python -c 'from tinygrad import Tensor; print((Tensor([1, 2, 3])+7).num
 DEV=XDNA python -m examples.xdna --steps 200
 DEV=XDNA python -m examples.xdna --matmul
 python -m examples.xdna --transformer
+python -m examples.xdna_llm --verify --tokens 4
 ```
 
 The training command runs a small two-layer network on XOR. It exercises random
@@ -46,6 +49,15 @@ readback; they are not token-generation speeds or NPU-only compute timings.
 weights on CPU and XDNA. It checks a four-token prefill and one-token decode with
 symbolic cache positions and TinyJit replay. It downloads no weights and does not
 generate text. The example selects each device explicitly.
+
+`examples.xdna_llm` downloads a revision-pinned, SHA256-checked 269 MB safetensors
+checkpoint and its tokenizer files. It needs no Hugging Face, PyTorch, tokenizers,
+or NPU runtime package. Use `--model /path/to/SmolLM2-135M-Instruct` to load an
+existing directory. This example accepts a plain completion prompt, runs greedy
+decoding, and stops at EOS or `--tokens`. Tokenization and the final argmax run on
+the host; embedding selection and every layer producing the logits run on XDNA.
+`--verify` compares all 49,152 logits and the chosen token against tinygrad CPU at
+each step. The example selects devices explicitly; `DEV=XDNA` is unnecessary.
 
 `Tensor(..., device="XDNA")` selects the NPU explicitly. `XDNA:1` selects
 `/dev/accel/accel1`. The backend does not silently move unsupported kernels to the
@@ -157,8 +169,11 @@ results are checked with tolerances against independent references.
   output views from becoming unsupported fused matrix kernels. The expanded
   multiply tensor stays fused with its reduction; it is never materialized just
   to separate these operations. This conservative choice adds dispatches.
-- General multidimensional tiling, other long reductions, and non-affine large
-  gathers are unfinished. The conservative
+- Masked contiguous float32 row gathers with int32 indices can stream large
+  embedding tables. The NPU requests rows and the host transports their bytes;
+  this is not direct device DMA from arbitrary embedding rows. Other large
+  non-affine gathers, general multidimensional tiling, and other long reductions
+  are unfinished. The conservative
   tiler raises `NotImplementedError` for these cases. An optimizer can flatten
   an otherwise simple matrix operation into a non-affine access pattern.
   Bounded non-affine accesses can retain their entire access window if that
@@ -166,8 +181,9 @@ results are checked with tolerances against independent references.
   uses this for shared key/value heads.
 - Float32 and integer arithmetic are supported within compiler/code-size limits.
   Float16 and bfloat16 use tinygrad's existing software decomposition and storage
-  conversion. Float64 arithmetic is rejected. Out-of-range float-to-integer
-  conversion has no specified result, as with the generated C casts.
+  conversion, which flush subnormal values to zero. Float64 arithmetic is rejected.
+  Out-of-range float-to-integer conversion has no specified result, as with the
+  generated C casts.
 - Overlapping writable parameter views are rejected because independently
   staged copies cannot preserve arbitrary aliasing dependencies.
 - There is one live kernel context per device instance. Switching kernel
@@ -223,6 +239,61 @@ vocabulary projection, or longer contexts. The scalar single-tile implementation
 also remains slow: block timings include host copies, compilation when needed,
 and context switches, and must not be quoted as full-model generation speed.
 
+## Pretrained model execution
+
+[The full-model example](../../examples/xdna_llm.py) uses
+[`HuggingFaceTB/SmolLM2-135M-Instruct`](https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/tree/12fd25f77366fa6b3b4b768ec3050bf629380bac).
+The loader maps ordinary dense Llama safetensors to tinygrad's existing model and
+preserves the tied embedding/output weights. It explicitly rejects unsupported
+RoPE scaling, quantization, sliding attention, and multi-device loading. Checkpoint
+bfloat16 weights are widened once on the CPU to float32, then copied to the NPU.
+Activations are float32 and KV storage is float16.
+
+The default prompt is `The capital of France is`. The verified four-token
+completion was ` Paris. Paris is`, with matching CPU and NPU greedy tokens at
+every step. This covers prefill, decode, JIT capture, and replay. The measured
+prefill took 152 seconds and the three decode steps took 89–90 seconds each,
+including compilation when needed, staging, and readback.
+These are full-model wall times, not compute-only measurements or FastFlowLM
+performance. Warm compiler caches and host load affect subsequent runs.
+
+At the current tile sizes, one-token decode requires 1,728 matrix submissions per
+transformer layer and 13,824 for the vocabulary head: **65,664 synchronous matrix
+submissions per token**, before copies and other operations. This explains why
+supporting the model's shapes is only the first step. Larger matrix tiles, vector
+instructions, and pipelined DMA/submission are needed to use the hardware well.
+
+Full-model comparisons use `rtol=1e-3, atol=5e-3` and require identical greedy
+tokens. In the initial run, maximum absolute logit differences were 0.00343 for
+prefill and 0.00425 for decode. A diagnostic with float32 KV caches reduced the
+prefill maximum to 0.000079, supporting accumulated cache-conversion differences
+as the main cause. Half conversion uses rounding to nearest even and flushes
+subnormals to zero; tiny differences entering the cache can also round to adjacent
+half values. This tolerance is a regression bound for the tested execution,
+not a model-quality guarantee for arbitrary prompts.
+
+The example restricts the cache to **16 positions**, and the prompt plus decode
+inputs must fit. It is a plain completion demonstration, not a full chat
+interface or a long-context benchmark. Decode uses TinyJit with a symbolic cache
+position. The first decode executes normally, the second captures, and subsequent
+decodes replay the captured programs with updated inputs and positions.
+
+### How embedding lookup fits
+
+The float32 embedding table occupies about 108 MiB, much larger than tile SRAM.
+[The gather recognizer](../../tinygrad/renderer/xdna_gather.py) accepts only a
+masked, contiguous row lookup with a zero fallback and proven bounds. Disabling
+the generic GPU reduction-splitting heuristic for XDNA allows the embedding's
+masked reduction to simplify into this lookup.
+
+Execution has two phases. The NPU validates token IDs and returns requested row
+numbers. The host validates those requests against the table bounds and transports
+at most four rows of 512 features per packet. The NPU copies valid values or writes
+zeros for invalid IDs. Row selection stays on the NPU; Python performs bounded
+byte movement. The protocol resets selected rows for every token batch, preserves
+float32 storage bits, and handles row and feature tails. Tests cover negative,
+out-of-range, repeated, and changing JIT indices, plus corrupt device requests.
+
 ## Validation and debugging
 
 ```sh
@@ -231,6 +302,7 @@ python -m pytest test/device/xdna -x -q -n12
 
 # Includes real hardware execution; one worker owns the hardware test suite
 RUN_XDNA=1 python -m pytest test/device/xdna -x -q -n12
+DEV=CPU python -m pytest test/runtime/test_llm_hf.py test/null/test_llm_tokenizer.py -x -q -n12
 python -m mypy tinygrad/
 python -m ruff check .
 
@@ -246,9 +318,9 @@ timeout does not establish correctness. Use the existing
 
 ## Work toward LLM-scale execution
 
-1. Load a small pretrained model, support its embedding lookup and vocabulary
-   projection, and compare logits across all layers against CPU. Generate tokens
-   with a short context before extending cache capacity and prompt length.
+1. Extend attention tiling to larger KV caches and prompts, then validate longer
+   pretrained sequences and chat templates. The current full-model example
+   establishes short-context execution only.
 2. Map work to multiple compute tiles and use AIE vector/matrix instructions,
    especially bfloat16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while

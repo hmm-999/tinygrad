@@ -207,6 +207,9 @@ class TestXDNAHardware(unittest.TestCase):
                dtypes.float16,dtypes.bfloat16):
       with self.subTest(dtype=dt):
         np.testing.assert_array_equal((tensor([1,2,3],dtype=dt)**2+3).float().numpy(),[4,7,12])
+    # Existing float decomposition flushes half subnormals; round-trip through real storage.
+    half = tensor([2**-24,-2**-24,2**-14,1]).half().contiguous().realize()
+    np.testing.assert_array_equal(half.float().numpy(),[0,0,2**-14,1])
     wide = np.array([2**40+3,-2**41+7,2**43-1],dtype=np.int64)
     np.testing.assert_array_equal((tensor(wide)*13+5).numpy(),wide*13+5)
     for dt in (dtypes.int32,dtypes.int64):
@@ -272,6 +275,22 @@ class TestXDNAHardware(unittest.TestCase):
       'np.testing.assert_array_equal((a@b).numpy(),np.full((1,67),129,np.float32))'],
       env={**os.environ,'DEV':'XDNA','PYTHONFAULTHANDLER':'1'},capture_output=True,text=True,timeout=60)
     self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+    from tinygrad import nn
+    table = rng.normal(size=(257,513)).astype(np.float32)
+    table.view(np.uint32)[0,:6] = [0x80000000,0x7fc00001,0x7f800000,0xff800000,1,0]
+    embedding = nn.Embedding(257,513)
+    embedding.weight.replace(tensor(table)).realize()
+    indices = np.array([-1,0,256,257,3,3,2**31-1],dtype=np.int32)
+    reference = np.zeros((7,513),dtype=np.float32)
+    valid = (indices >= 0)&(indices < 257)
+    reference[valid] = table[indices[valid]]
+    np.testing.assert_array_equal(embedding(tensor(indices)).numpy().view(np.uint32),reference.view(np.uint32))
+    @TinyJit
+    def lookup(ids): return embedding(ids).realize()
+    for i in (-1,0,256,17):
+      actual = lookup(tensor([i],dtype=dtypes.int32)).numpy()
+      expected = table[i:i+1] if i >= 0 else np.zeros((1,513),np.float32)
+      np.testing.assert_array_equal(actual.view(np.uint32),expected.view(np.uint32))
     from examples.xdna import transformer
     transformer()
     maps = pathlib.Path('/proc/self/maps').read_text().lower()

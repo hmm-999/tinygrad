@@ -99,6 +99,8 @@ pm_mops = PatternMatcher([
 # 0. do some cleanup rewrites, mostly copied from the old stuff
 
 def split_reduceop(reduce:UOp, x:UOp):
+  # XDNA streams bounded tiles; the GPU occupancy split hides masked gathers and adds large partial buffers.
+  if isinstance(reduce.device,str) and reduce.device.split(':')[0] == 'XDNA': return None
   if prod(reduce.shape) == 0: return None
   if not SPLIT_REDUCEOP or not all_int(x.shape) or prod(x.shape[:reduce.arg[1]])<getenv("REDUCEOP_SPLIT_THRESHOLD", 32768): return None
   # if there are few globals, make some reduces into globals by splitting into two kernels
