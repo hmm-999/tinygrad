@@ -188,7 +188,7 @@ class XDNAProgram(Program['XDNADevice']):
     g = self.meta['gemm']
     m,n,_ = g['shape']
     itemsize = gemm_input_itemsize(g)
-    tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'],itemsize)
+    tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'],itemsize,g.get('tile_k',64))
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
     abase,bbase = g['bases']

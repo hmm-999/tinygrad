@@ -100,6 +100,23 @@ class TestXDNALLMPrecision(unittest.TestCase):
       actual = run(Tensor(inputs,device='CPU').realize()).numpy()
       np.testing.assert_allclose(actual,rounded_bf16(inputs)@rounded_bf16(weights).T,rtol=2e-4,atol=2e-4)
 
+  def test_residual_projection_preserves_row_order_and_adds_bias_once(self):
+    rng = np.random.default_rng(532)
+    weights = rounded_bf16(rng.normal(size=(11,17)))
+    bias = rng.normal(size=11).astype(np.float32)
+    layer = BF16Linear(Tensor(weights).cast(dtypes.bfloat16).realize(),Tensor(bias),residual=True)
+    for shape in ((17,),(1,1,17),(2,3,17)):
+      inputs = rng.normal(size=shape).astype(np.float32)
+      high = rounded_bf16(inputs)
+      middle = rounded_bf16(inputs-high)
+      low = rounded_bf16((inputs-high)-middle)
+      ordinary = high@weights.T+bias
+      reference = (high@weights.T+(middle@weights.T+low@weights.T))+bias
+      actual = layer(Tensor(inputs)).numpy()
+      np.testing.assert_allclose(actual,reference,rtol=2e-6,atol=2e-6)
+      full = inputs@weights.T+bias
+      self.assertLess(np.max(np.abs(actual-full)),0.01*np.max(np.abs(ordinary-full)))
+
   def test_unsupported_linear_is_rejected_before_any_module_replacement(self):
     for attribute in ('groups','ggml_type','packed','shard_axis','scale','weight_scale_inv'):
       with self.subTest(attribute=attribute):
@@ -149,7 +166,7 @@ class TestXDNALLMPrecision(unittest.TestCase):
         self.assertEqual(int(actual.argmax()),int(expected.argmax()))
 
   def test_loader_default_and_explicit_mode_on_cpu_without_checkpoint_downloads(self):
-    for precision in ('float32','bfloat16'):
+    for precision in ('float32','bfloat16','bfloat16-residual'):
       with self.subTest(precision=precision):
         source = Transformer(config())
         source.output.weight = source.token_embd.weight
@@ -165,6 +182,12 @@ class TestXDNALLMPrecision(unittest.TestCase):
         for model in (cpu,copy):
           if precision=='float32': self.assertIs(model.output.weight.uop,model.token_embd.weight.uop)
           else: self.assertIsNot(model.output.weight.uop,model.token_embd.weight.uop)
+          for block,name in layers(model)[:-1]:
+            projection = getattr(block,name)
+            narrowed = precision in ('bfloat16','bfloat16-residual')
+            self.assertIs(type(projection),BF16Linear if narrowed else Linear)
+            self.assertEqual(projection.weight.dtype,dtypes.bfloat16 if narrowed else dtypes.float32)
+            if narrowed: self.assertEqual(projection.residual,precision=='bfloat16-residual')
         for name,value in get_state_dict(cpu).items():
           other = get_state_dict(copy)[name]
           self.assertEqual(value.device,'CPU')

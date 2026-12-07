@@ -73,11 +73,29 @@ class TestXDNABF16Gemm(unittest.TestCase):
           self.assertEqual(meta['gemm']['input_dtype'],'bfloat16')
           self.assertEqual(meta['gemm']['roles'],[1,2,0])
           self.assertEqual([p['buffer_size'] for p in meta['params']],[m*n*4,m*k*2,k*n*2])
-          self.assertEqual(meta['size'],gemm_layout((m,n,k),2)[-1])
+          self.assertEqual(meta['size'],gemm_layout((m,n,k),2,meta['gemm'].get('tile_k',64))[-1])
           validate_gemm(meta)
     split = match_gemm(bf16_matrix_uops(5,67,135,transpose_b=True,split_k=27))
     self.assertEqual(gemm_packet_count(split['gemm']),30)
     self.assertEqual(split['gemm']['k_axes'],[[5,135,27],[27,1,1]])
+
+  def test_decode_tiles_keep_legacy_packets_compatible(self):
+    meta = match_gemm(bf16_matrix_uops(2,1536,576,transpose_b=True))
+    g = meta['gemm']
+    self.assertEqual(g['tile_k'],192)
+    self.assertEqual(gemm_packet_count(g),144)
+    self.assertLessEqual(meta['size'],16384)
+    del g['tile_k']
+    with self.assertRaises(ValueError): validate_gemm(meta)  # old layout with new size
+    meta['size'] = gemm_layout(g['shape'],2)[-1]
+    validate_gemm(meta)
+    self.assertEqual(gemm_packet_count(g),432)
+    for depth in (True,128,1024):
+      g['tile_k'] = depth
+      with self.assertRaises(ValueError): validate_gemm(meta)
+    self.assertEqual(match_gemm(bf16_matrix_uops(51,1536,576))['gemm']['tile_k'],192)
+    for m,k,split in ((2,577,0),(2,576,64)):
+      self.assertNotIn('tile_k',match_gemm(bf16_matrix_uops(m,64,k,split_k=split))['gemm'])
 
   def test_rejects_other_dtypes_and_cast_after_product(self):
     self.assertIsNone(match_gemm(bf16_matrix_uops(cast_before=False)))

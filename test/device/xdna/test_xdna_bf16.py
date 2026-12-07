@@ -81,6 +81,18 @@ class TestXDNABF16(unittest.TestCase):
         if case == 'emulated': self.assertNotIn(dtypes.bfloat16,[p.dtype for program in programs for p in program.arg.params])
         if case == 'float32': self.assertTrue(any('gemm' in spec for spec in specs))
 
+  def test_residual_decode_shares_one_weight_tile_and_merges_contiguous_rows(self):
+    from examples.xdna_llm import BF16Linear
+    with Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0):
+      x = Tensor.empty(1,1,576,device='XDNA')
+      w = Tensor.empty(49152,576,device='XDNA',dtype=dtypes.bfloat16)
+      result = BF16Linear(w,residual=True)(x)
+      specs = [json.loads(do_to_program(call.src[0],renderer()).src[2].arg) for call in result.schedule_linear().src
+               if call.op is Ops.CALL and call.src[0].op is Ops.SINK]
+    self.assertEqual([(g['shape'],g['input_dtype'],g['tile_k']) for spec in specs if (g:=spec.get('gemm'))],
+                     [([3,49152,576],'bfloat16',192)])
+    self.assertFalse(any(s.get('window',{}).get('chunk') == 1 and s['window']['axes'] == [49152] for s in specs))
+
   def test_realize_map_peels_only_explicit_bf16_widening(self):
     with Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0):
       a = Tensor.empty(16,device='XDNA',dtype=dtypes.bfloat16)

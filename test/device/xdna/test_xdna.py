@@ -186,6 +186,42 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_deep_bf16_tiles(self):
+    import numpy as np
+    from extra.xdna.bf16_bench import metadata, signature
+    from tinygrad.device import Device
+    from tinygrad.helpers import Target
+    from tinygrad.renderer import TinyELF
+    from tinygrad.renderer.xdna import XDNACompiler
+    from tinygrad.renderer.xdna_gemm import gemm_layout, render_gemm
+    from tinygrad.runtime.ops_xdna import XDNAProgram
+    m,k,n = 3,576,67
+    dev,compiler = Device['XDNA'],XDNACompiler()
+    programs = []
+    for native in (False,True):
+      meta = metadata(m,k,n)
+      if native:
+        meta['gemm']['tile_k'] = 192
+        meta['size'] = gemm_layout((m,n,k),2,192)[-1]
+      lib = compiler.compile_cached(render_gemm(meta,native_bf16=native))
+      programs.append(XDNAProgram(dev,TinyELF(lib,'deep_tile',Target('XDNA'),signature(meta))))
+    rng = np.random.default_rng(314)
+    for exceptional in (False,True,False):
+      a,b = [(rng.normal(size=shape).astype(np.float32).view(np.uint32)>>16).astype(np.uint16) for shape in ((m,k),(n,k))]
+      if exceptional:
+        a[1,143:148] = [0,0x8000,1,0x2000,0x5f80]
+        b[3:8,150] = [0x7f80,0xff80,0x7fc1,0x8001,0]
+      results = []
+      for program in programs:
+        output = np.full(m*n+2,1234.5,np.float32)
+        program(a.ctypes.data,b.ctypes.data,output[1:-1].ctypes.data)
+        np.testing.assert_array_equal(output[[0,-1]],1234.5)
+        results.append(output[1:-1])
+      scalar,deep = results
+      np.testing.assert_array_equal(np.isnan(scalar),np.isnan(deep))
+      mask = ~np.isnan(scalar)
+      np.testing.assert_array_equal(scalar.view(np.uint32)[mask],deep.view(np.uint32)[mask])
+
   def check_bf16(self):
     import numpy as np
     from tinygrad import Tensor, TinyJit
@@ -267,6 +303,7 @@ class TestXDNAHardware(unittest.TestCase):
   def test_numeric_suite(self):
     self.check_context_cache()
     self.check_bf16()
+    self.check_deep_bf16_tiles()
     import numpy as np
     from tinygrad import Tensor, TinyJit
     rng = np.random.default_rng(42)

@@ -10,6 +10,7 @@ from tinygrad.nn.state import get_state_dict
 
 REPOSITORY = 'HuggingFaceTB/SmolLM2-135M-Instruct'
 REVISION = '12fd25f77366fa6b3b4b768ec3050bf629380bac'
+LINEAR_MODES = ('float32','bfloat16','bfloat16-residual')
 FILES = {
   'config.json':'8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a',
   'tokenizer.json':'9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c',
@@ -25,16 +26,28 @@ def checkpoint() -> pathlib.Path:
 
 class BF16Linear:
   """Explicit BF16 storage/activation rounding, followed by FP32 multiplication and accumulation."""
-  def __init__(self, weight:Tensor, bias:Tensor|None=None):
+  def __init__(self, weight:Tensor, bias:Tensor|None=None, *, residual:bool=False):
     if weight.dtype != dtypes.bfloat16 or (bias is not None and bias.dtype != dtypes.float32):
       raise ValueError('BF16Linear requires BF16 weights and FP32 bias')
-    self.weight,self.bias = weight,bias
+    self.weight,self.bias,self.residual = weight,bias,residual
 
   def __call__(self, x:Tensor) -> Tensor:
-    out = x.cast(dtypes.bfloat16).contiguous().float().matmul(self.weight.float().T,dtype=dtypes.float32)
+    high = x.cast(dtypes.bfloat16).contiguous()
+    if self.residual:
+      remainder = x.float()-high.float()
+      middle = remainder.cast(dtypes.bfloat16)
+      low = (remainder-middle.float()).cast(dtypes.bfloat16)
+      # Three rows fit the four-row decode tile and share its weights. Keep
+      # each term's outputs contiguous for the following FP32 elementwise sum.
+      rows = high.stack(middle,low,dim=0).reshape(-1,x.shape[-1]).contiguous()
+      projected = rows.float().matmul(self.weight.float().T,dtype=dtypes.float32).contiguous()
+      terms = projected.reshape(3,*x.shape[:-1],self.weight.shape[0])
+      out = terms[0].contiguous()+(terms[1].contiguous()+terms[2].contiguous())
+    else:
+      out = high.float().matmul(self.weight.float().T,dtype=dtypes.float32)
     return out if self.bias is None else out+self.bias
 
-def configure_bf16_linears(model:Transformer) -> int:
+def configure_bf16_linears(model:Transformer, *, residual:bool=False) -> int:
   # This example supports the ordinary dense Llama/SmolLM2 projections. Preflight
   # every layer before changing any module; quantized/grouped variants need their own precision policy.
   selected = []
@@ -56,14 +69,14 @@ def configure_bf16_linears(model:Transformer) -> int:
     layer = getattr(parent,name)
     key = layer.weight.uop
     if key not in converted: converted[key] = layer.weight.cast(dtypes.bfloat16).contiguous().realize()
-    replacements.append((parent,name,BF16Linear(converted[key],layer.bias)))
+    replacements.append((parent,name,BF16Linear(converted[key],layer.bias,residual=residual)))
   # Assign new tensors instead of mutating the tied output/embedding Tensor.
   # Embeddings and normalization retain FP32 storage and arithmetic.
   for parent,name,layer in replacements: setattr(parent,name,layer)
   return len(replacements)
 
 def load_models(path:pathlib.Path, max_context:int, linear_dtype:str='float32', target:str='XDNA'):
-  if linear_dtype not in ('float32','bfloat16'): raise ValueError('unsupported linear dtype')
+  if linear_dtype not in LINEAR_MODES: raise ValueError('unsupported linear dtype')
   device = Target.parse(target).device
   # Widen checkpoint storage once on the CPU, preserving tied storage. FP32 is
   # the default; the explicit BF16 mode narrows only projection weights/inputs.
@@ -74,7 +87,7 @@ def load_models(path:pathlib.Path, max_context:int, linear_dtype:str='float32', 
       key = p.uop
       if key not in converted: converted[key] = p.float().contiguous().realize()
       p.replace(converted[key])
-    if linear_dtype == 'bfloat16': configure_bf16_linears(cpu)
+    if linear_dtype != 'float32': configure_bf16_linears(cpu,residual=linear_dtype == 'bfloat16-residual')
   with Context(DEV=target):
     actual = Transformer(cpu.config)
     source,uploaded = get_state_dict(cpu),{}
@@ -83,7 +96,7 @@ def load_models(path:pathlib.Path, max_context:int, linear_dtype:str='float32', 
       if key not in uploaded: uploaded[key] = source[name].to(device).realize()
       p.replace(uploaded[key])
     # Weights are already BF16 here: upload the CPU-rounded bytes only once.
-    if linear_dtype == 'bfloat16': configure_bf16_linears(actual)
+    if linear_dtype != 'float32': configure_bf16_linears(actual,residual=linear_dtype == 'bfloat16-residual')
   return cpu,actual
 
 def main():
@@ -93,8 +106,8 @@ def main():
   parser.add_argument('--tokens',type=int,default=3,help='maximum number of new tokens')
   parser.add_argument('--max-context',type=int,default=1024,help='cache capacity; this example currently validates up to 1024 positions')
   parser.add_argument('--kv-dtype',choices=('float32','float16'),default='float32',help='cache storage; float32 avoids half-cache rounding drift')
-  parser.add_argument('--linear-dtype',choices=('float32','bfloat16'),default='float32',
-                      help='projection weights/inputs; experimental BF16 rounds activations and retains FP32 accumulation/output')
+  parser.add_argument('--linear-dtype',choices=LINEAR_MODES,default='float32',
+                      help='projection precision; bfloat16-residual uses three BF16 activation terms with FP32 accumulation')
   parser.add_argument('--device',default='XDNA',help="tinygrad target, e.g. XDNA or KFD+AMD:LLVM; uses the existing backend unchanged")
   parser.add_argument('--verify',action='store_true',help='compare every full logit vector and greedy token against CPU')
   parser.add_argument('--profile',nargs='?',type=pathlib.Path,const=pathlib.Path('xdna-profile.json'),metavar='JSON',

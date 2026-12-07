@@ -11,10 +11,11 @@ def gemm_input_itemsize(g):
   if g['input_dtype'] != 'bfloat16': raise ValueError('invalid GEMM input dtype')
   return 2
 
-def gemm_layout(shape, input_itemsize=4):
+def gemm_layout(shape, input_itemsize=4, tile_k=64):
   if type(input_itemsize) is not int or input_itemsize not in (2,4): raise ValueError('invalid GEMM input itemsize')
+  if type(tile_k) is not int or tile_k not in ((64,192) if input_itemsize == 2 else (64,)): raise ValueError('invalid GEMM K tile')
   m, n, k = shape
-  tm, tn, tk = min(4,m), min(32,n), min(64,k)
+  tm, tn, tk = min(4,m), min(32,n), min(tile_k,k)
   aoff = 64
   boff = round_up(aoff+tm*tk*input_itemsize,64)
   return tm, tn, tk, aoff, boff, round_up(max(boff+tk*tn*input_itemsize,tm*tn*4),64)
@@ -23,7 +24,7 @@ def validate_gemm(meta):
   if set(meta) != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
-  if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype'} != {'shape','roles','strides','bases'}:
+  if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype','tile_k'} != {'shape','roles','strides','bases'}:
     raise ValueError('invalid GEMM plan')
   input_itemsize = gemm_input_itemsize(g)
   def integers(v, length, low=0):
@@ -31,7 +32,8 @@ def validate_gemm(meta):
   if not integers(g['shape'],3,1) or not integers(g['roles'],3) or set(g['roles']) != {0,1,2}: raise ValueError('invalid GEMM dimensions')
   if not integers(g['bases'],2) or not isinstance(g['strides'],list) or len(g['strides']) != 2 or \
       not all(integers(s,2) for s in g['strides']): raise ValueError('invalid GEMM strides')
-  if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'],input_itemsize)[-1]: raise ValueError('invalid GEMM packet size')
+  if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'],input_itemsize,g.get('tile_k',64))[-1]:
+    raise ValueError('invalid GEMM packet size')
   if not isinstance(params,list) or len(params) != 3: raise ValueError('invalid GEMM parameters')
   a,b,c = g['roles']
   for i,p in enumerate(params):
@@ -52,7 +54,7 @@ def validate_gemm(meta):
 def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],g['strides'][1][0]]])
 
 def gemm_packet_count(g):
-  tm,tn,tk,*_ = gemm_layout(g['shape'],gemm_input_itemsize(g))
+  tm,tn,tk,*_ = gemm_layout(g['shape'],gemm_input_itemsize(g),g.get('tile_k',64))
   axes = reduction_axes(g)
   return ceildiv(g['shape'][0],tm)*ceildiv(g['shape'][1],tn)*prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
 
@@ -131,12 +133,16 @@ def match_gemm(uops:list[UOp]):
         m,n,k = bounds[mr] if mr is not None else 1,bounds[nr] if nr is not None else 1,prod(bounds[r] for r in reds)
         if cbase or any(cs[r] for r in reds) or (mr is not None and cs[mr] != n) or (nr is not None and cs[nr] != 1): continue
         if (nr is not None and ass[nr]) or (mr is not None and bs[mr]): continue
+        # These BF16 projections divide evenly into deep packets. Four rows
+        # and 32 columns at K=192 fit the existing 16 KiB FIFO limit.
+        tile_k = 192 if input_itemsize == 2 and n >= 32 and bounds[red] % 192 == 0 else 64
         meta = {'gemm':{'shape':[m,n,k], 'roles':[params.index(p) for p in (a,b,c)],
                         'strides':[[ass.get(mr,0),ass[red]],[bs[red],bs.get(nr,0)]], 'bases':[abase,bbase]},
                 'params':[{'buffer_size':p.max_numel()*p.dtype.itemsize,'scalar':False,'write':p is c} for p in params],
-                'size':gemm_layout((m,n,k),input_itemsize)[-1], 'batch':MAX_GEMM_BATCH}
+                'size':gemm_layout((m,n,k),input_itemsize,tile_k)[-1], 'batch':MAX_GEMM_BATCH}
         if input_itemsize == 2: meta['gemm']['input_dtype'] = 'bfloat16'
         if len(reds) > 1: meta['gemm']['k_axes'] = [[bounds[r],ass[r],bs[r]] for r in reds]
+        if tile_k != 64: meta['gemm']['tile_k'] = tile_k
         validate_gemm(meta)
         return meta
   except (NotImplementedError,ValueError): return None
@@ -146,41 +152,62 @@ def bf16_native_guard_source(tn:int, tk:int) -> str:
   # BF16 exponent fields64..190 give unbiased exponents -63..63. Every
   # product therefore has an exact, finite, NORMAL float32 representation.
   # Native multiply flushes subnormal products and may change zero signs.
-  return f'''static inline int tg_bf16_native_ok(const unsigned short *a, const unsigned short *b, const unsigned int *header) {{
+  return f'''static inline int tg_bf16_operand_ok(unsigned short word) {{
+  unsigned int mag = word & 0x7fffu;
+  return mag >= 0x2000u && mag <= 0x5f7fu;
+}}
+static inline int tg_bf16_native_ok(const unsigned short *a, const unsigned short *b, const unsigned int *header) {{
   if (header[1] != 32) return 0;
   for (unsigned int m=0; m<header[0]; m++)
-    for (unsigned int k=0; k<header[2]; k++) {{
-      unsigned int magnitude = a[m*{tk}+k]&0x7fffu;
-      if (magnitude < 0x2000u || magnitude > 0x5f7fu) return 0;
-    }}
+    for (unsigned int k=0; k<header[2]; k++)
+      if (!tg_bf16_operand_ok(a[m*{tk}+k])) return 0;
   for (unsigned int k=0; k<header[2]; k++)
-    for (unsigned int n=0; n<header[1]; n++) {{
-      unsigned int magnitude = b[k*{tn}+n]&0x7fffu;
-      if (magnitude < 0x2000u || magnitude > 0x5f7fu) return 0;
-    }}
+    for (unsigned int n=0; n<header[1]; n++)
+      if (!tg_bf16_operand_ok(b[k*{tn}+n])) return 0;
   return 1;
 }}
 '''
 
 def render_bf16_gemm(meta, native:bool) -> str:
-  tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'],2)
+  tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'],2,meta['gemm'].get('tile_k',64))
   scalar = f'''for (unsigned int k=0; k<header[2]; k++)
     for (unsigned int m=0; m<header[0]; m++)
       for (unsigned int n=0; n<header[1]; n++)
         accumulator[m*{tn}+n] += tg_bf16(a[m*{tk}+k])*tg_bf16(b[k*{tn}+n]);'''
   # Guard every active operand before using native products. Scalar fallback
   # retains exceptional-value behavior and avoids partial-column vector reads.
+  vector_row = f'''v32bfloat16 av = (v32bfloat16)broadcast_to_v32int16((short)a[m*{tk}+k]);
+        v32accfloat product = mul_elem_32(av,bv);
+        v32accfloat previous = (v32accfloat)*(const v32float*)(accumulator+m*{tn});
+        *(v32float*)(accumulator+m*{tn}) = (v32float)add(previous,product);'''
   vector = f'''if (tg_bf16_native_ok(a,b,header)) {{
     for (unsigned int k=0; k<header[2]; k++) {{
       v32bfloat16 bv = *(const v32bfloat16*)(b+k*{tn});
       for (unsigned int m=0; m<header[0]; m++) {{
-        v32bfloat16 av = (v32bfloat16)broadcast_to_v32int16((short)a[m*{tk}+k]);
-        v32accfloat product = mul_elem_32(av,bv);
-        v32accfloat previous = (v32accfloat)*(const v32float*)(accumulator+m*{tn});
-        *(v32float*)(accumulator+m*{tn}) = (v32float)add(previous,product);
+        {vector_row}
       }}
     }}
-  }} else {{
+  }}'''
+  # Rounding remainders can be zero. In deep tiles, check each K
+  # slice independently so that one such row does not scalarize 192 slices.
+  if meta['gemm'].get('tile_k') == 192:
+    vector += f''' else if (header[1] == 32) {{
+    for (unsigned int k=0; k<header[2]; k++) {{
+      int safe_b = 1;
+      for (unsigned int n=0; n<32; n++) {{
+        if (!tg_bf16_operand_ok(b[k*{tn}+n])) {{ safe_b = 0; break; }}
+      }}
+      v32bfloat16 bv = *(const v32bfloat16*)(b+k*{tn});
+      for (unsigned int m=0; m<header[0]; m++) {{
+        if (safe_b && tg_bf16_operand_ok(a[m*{tk}+k])) {{
+          {vector_row}
+        }} else {{
+          for (unsigned int n=0; n<32; n++) accumulator[m*{tn}+n] += tg_bf16(a[m*{tk}+k])*tg_bf16(b[k*{tn}+n]);
+        }}
+      }}
+    }}
+  }}'''
+  vector += f''' else {{
     {scalar}
   }}'''
   native = native and tn == 32

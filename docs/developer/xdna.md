@@ -357,14 +357,23 @@ a separate narrowed tensor so tied embeddings retain FP32 storage. Unsupported
 selected modules, grouped/quantized/scaled projections, and sharded weights are
 rejected before replacing any module. This helper is local to the example.
 
+`--linear-dtype bfloat16-residual` uses the same BF16 weights and splits each
+FP32 activation into three terms. It rounds the activation to BF16, subtracts
+the widened value in FP32, then repeats for the middle and low terms. It stacks
+the three terms into a single matrix, multiplies by the shared weights, and
+adds the three FP32 output rows, followed by the bias. One decode token uses
+three of the four matrix rows that one AIE core can process in a packet. Each
+term's outputs are contiguous so the final addition can stream them. For
+prefill, each input token contributes three rows.
+
 Use `--device 'KFD+AMD:LLVM'` for the existing AMD GPU backend. The full target
 selects its interface and renderer; no backend or driver modification is performed.
-`--verify` retains the same full-logit tolerances in both precision modes. A matching
+`--verify` uses the same full-logit tolerances for all three projection modes. A matching
 greedy token alone does not pass. Small FP32 differences before BF16 activation
 rounding can cross a rounding boundary, so BF16 full-model agreement requires its
 own validation; successful isolated BF16 GEMMs do not establish it.
 
-On the 17-token comparison prompt below, explicit BF16 prefill currently fails
+On the 17-token comparison prompt below, single-term BF16 prefill failed
 the unchanged `rtol=2e-4, atol=2e-4` full-logit check on **both** devices. Maximum
 absolute differences from the same-precision CPU reference were 0.143043 on XDNA
 and 0.129868 on `KFD+AMD:LLVM` (`gfx1152`). Both selected the same first greedy
@@ -416,7 +425,7 @@ timings. Comparisons with the earlier 16-position half-cache run also change
 configuration. This validates a short populated sequence in a larger allocation,
 not a filled 1,024-token model run.
 
-At the current tile sizes, one-token decode still needs 1,728 matrix packets per
+With FP32 projection inputs, one-token decode needs 1,728 matrix packets per
 transformer layer and 13,824 for the vocabulary head. Batching reduces their
 **65,664 driver submissions to 4,194 per token**: 111 per layer and 864 for the
 head. Copies and other operations add their own submissions. This count reduction
@@ -555,11 +564,12 @@ also contains model-specific kernels and a Q4NX weight-layout converter.
 Those are useful architectural references. This tinygrad change implements
 bounded staging for the existing tensor operations; it still materializes
 attention intermediates and uses one compute tile with synchronous submission.
-GEMM/window packet batching and bulk host copies are implemented. Fused online
-attention, direct strided DMA, production vector/matrix arithmetic, and work across
-multiple tiles remain separate performance work. The vector GEMM candidate is
-diagnostic only, with the accuracy limits documented below. No FastFlowLM, XRT,
-or HRX library is linked into this runtime.
+GEMM/window packet batching, bulk host copies, and guarded vector products for
+BF16 GEMMs are implemented. Fused online attention, direct strided DMA, native
+matrix instructions, and work across multiple tiles remain separate performance
+work. The emulated FP32 vector GEMM candidate is diagnostic only, with the
+accuracy limits documented below. No FastFlowLM, XRT, or HRX library is linked
+into this runtime.
 
 This is compatible with a compiler backend. An XDNA overlay contains executable
 code for fixed compute processors plus stream-switch configuration; its control
@@ -655,8 +665,36 @@ not five independent model runs. Replay medians correspond to about 69.85 and
 synchronization, readback, and profiler overhead. The current XDNA implementation
 uses one compute tile and thousands of submissions per token; this compares
 existing backends, not peak silicon capabilities or FastFlowLM. GPU backend and
-driver code were left unchanged. The BF16 full-model failures described above
+driver code were left unchanged. The single-term BF16 full-model failures described above
 remain failed results and are excluded from validated throughput comparisons.
+
+On the NPU, three-term BF16 projections with 192-deep tiles generated the same
+eight tokens. All 49,152 logits and the greedy token passed the same-precision
+CPU comparison on all eight steps (`rtol=2e-4, atol=2e-4`, largest absolute
+difference 0.00004673). A separate CPU check compared the three-term arithmetic
+with the original FP32 model on the same token sequence. All eight full-logit
+checks passed there too, with a largest absolute difference of 0.00008011.
+The checkpoint, prompt, cache and timing scope matched the FP32 run above.
+This was one timed run per configuration.
+
+| Raw XDNA on SmolLM2-135M | FP32 | Three-term BF16 |
+| --- | ---: | ---: |
+| Prefill, 17 input tokens | 175.30 s | 90.54 s |
+| Median warm decode, five replays | 21.22 s/token | 11.75 s/token |
+| GEMM driver submissions per decode token | 4,194 | 1,458 |
+
+Warm decode ranged from 11.64 to 11.94 s/token (median 0.085 tokens/s).
+Each decode used 211 BF16 matrix multiplications on a single compute tile.
+In the median replay, matrix programs took about 6.4 s, including host packing,
+driver submission and readback. The profile also records windowed and generic
+programs so the remaining decode time can be measured separately.
+
+```sh
+nix develop -c python -m examples.xdna_llm --device XDNA --model /tmp/smollm2-135m-instruct \
+  --linear-dtype bfloat16-residual --tokens 8 --max-context 1024 --kv-dtype float32 --verify \
+  --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
+  --profile /tmp/xdna-residual-final-npu.json
+```
 
 The matching matrix runs used seed 42, three synchronized warmups and five timed
 replays per case. All 24 device/precision/shape cases passed every NumPy check at
@@ -779,8 +817,8 @@ Keep the widening casts fused with the product; explicitly realizing them first
 creates FP32 input buffers. A BF16 product widened only after multiplication is
 a different graph and does not match this specialization. Mixed input types and
 BF16 output/accumulation also use the generic path. The pretrained LLM example
-keeps FP32 as its default and selects BF16 projections only with the explicit
-`--linear-dtype bfloat16` option described above. These isolated kernel benchmarks
+keeps FP32 as its default and offers both BF16 projection modes described
+above. These isolated kernel benchmarks
 do not measure full-model speed or accuracy.
 
 The renderer preserves BF16 storage types through dtype lowering, representing
@@ -808,8 +846,17 @@ unbiased exponents -63 through 63. Products then range from the smallest normal
 FP32 value to below its largest finite value, and two BF16 significands require
 at most 16 product bits, fitting exactly in FP32.
 
-If any active value fails this check, or the packet has fewer than 32 columns,
-the whole packet uses scalar FP32 multiplication after bit-preserving widening.
+The renderer selects K=192 for BF16 matrices with at least 32 columns and an
+innermost reduction extent divisible by 192. Four activation rows, 32 weight
+columns and the header fit in 13,888 bytes at that depth. Other shapes and
+existing executables without a `tile_k` field use the original K limit of 64.
+
+For the original 64-deep layout, any active value outside the guard sends the
+whole packet through scalar FP32 multiplication after bit-preserving widening.
+The 192-deep layout first tries the same guard. On a miss with 32 columns, it
+checks the 32 weights at each K position and each row's activation. A row
+whose operands all pass uses vector products at that position. Other rows use
+scalar products. Both layouts use scalar products for partial columns.
 Padding does not participate in the check. Both paths preserve K order, use
 separate multiplication and the existing FP32 adder, and share the same tile
 accumulator across packets. This preserves scalar behavior across native/scalar

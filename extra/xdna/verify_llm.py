@@ -20,7 +20,7 @@ from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import prod
 from tinygrad.renderer.xdna_gemm import validate_gemm
 from tinygrad.runtime.ops_xdna import XDNAProgram
-from examples.xdna_llm import REPOSITORY, REVISION, checkpoint, load_models
+from examples.xdna_llm import LINEAR_MODES, REPOSITORY, REVISION, checkpoint, load_models
 from tinygrad.llm.tokenizer import SimpleTokenizer
 
 @dataclass
@@ -194,7 +194,7 @@ def main(argv=None):
   parser.add_argument('--prompt',default='Paris is the capital of France. Berlin is the capital of Germany. Rome is the')
   parser.add_argument('--tokens',type=int,default=8)
   parser.add_argument('--max-context',type=int,default=1024)
-  parser.add_argument('--linear-dtype',choices=('float32','bfloat16'),default='bfloat16')
+  parser.add_argument('--linear-dtype',choices=LINEAR_MODES,default='bfloat16')
   parser.add_argument('--report',type=pathlib.Path,default=pathlib.Path('/tmp/xdna-llm-verification.json'))
   args = parser.parse_args(argv)
   if not args.run: parser.error('pass --run to execute the NPU diagnostic')
