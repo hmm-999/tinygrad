@@ -1,5 +1,6 @@
 """Pretrained SmolLM2 completion on XDNA, with optional full-logit CPU verification."""
 import argparse, pathlib, time
+from contextlib import nullcontext
 import numpy as np
 from tinygrad import Tensor, TinyJit, UOp, Context, dtypes
 from tinygrad.helpers import fetch
@@ -49,6 +50,8 @@ def main():
   parser.add_argument('--max-context',type=int,default=1024,help='cache capacity; this example currently validates up to 1024 positions')
   parser.add_argument('--kv-dtype',choices=('float32','float16'),default='float32',help='cache storage; float32 avoids half-cache rounding drift')
   parser.add_argument('--verify',action='store_true',help='compare every full logit vector and greedy token against CPU')
+  parser.add_argument('--profile',nargs='?',type=pathlib.Path,const=pathlib.Path('xdna-profile.json'),metavar='JSON',
+                      help='report per-phase XDNA host timings and save JSON (default: xdna-profile.json)')
   args = parser.parse_args()
   if args.tokens < 1 or not 1 <= args.max_context <= 1024: parser.error('tokens must be positive and max-context must be in [1,1024]')
   path = args.model or checkpoint()
@@ -69,6 +72,16 @@ def main():
         block.cache_kv = block.cache_kv.cast(getattr(dtypes,args.kv_dtype)).realize()
   @TinyJit
   def decode(x,pos): return npu.logits(x,pos).realize()
+  profile = None
+  if args.profile is not None:
+    from examples.xdna_profile import XDNAProfile
+    from tinygrad.device import Device
+    from tinygrad.helpers import getenv
+    profile = XDNAProfile(args.profile,{'model':REPOSITORY,'revision':REVISION,'model_path':str(path),
+                                      'max_context':max_context,'kv_dtype':args.kv_dtype,'prompt_tokens':len(tokens),
+                                      'requested_tokens':args.tokens,'verify':args.verify,
+                                      'context_cache':Device['XDNA'].raw.context_cache,
+                                      'requested_gemm_mode':getenv('XDNA_GEMM_MODE','scalar')})
   print(f'Prompt: {args.prompt!r} ({len(tokens)} tokens, context capacity {max_context})',flush=True)
   position,generated = 0,[]
   for step in range(args.tokens):
@@ -76,18 +89,31 @@ def main():
       with Context(DEV='CPU'): expected = cpu.logits(Tensor([tokens],device='CPU'),position).numpy()
     with Context(DEV='XDNA'):
       x = Tensor([tokens],device='XDNA').realize()
-      start = time.perf_counter()
-      logits = (npu.logits(x,position) if step == 0 else decode(x,UOp.variable('position',0,max_context-1).bind(position))).numpy()
-      elapsed = time.perf_counter()-start
-    if not np.isfinite(logits).all(): raise RuntimeError('non-finite model logits')
-    token = int(logits.argmax())  # Tokenization and greedy token selection run on the host.
+      phase = ('prefill','decode_eager','decode_capture','decode_replay')[min(step,3)]
+      with profile.phase(phase,token_index=step+1,position=position,input_tokens=len(tokens)) if profile is not None else nullcontext():
+        start = time.perf_counter()
+        logits = (npu.logits(x,position) if step == 0 else decode(x,UOp.variable('position',0,max_context-1).bind(position))).numpy()
+        elapsed = time.perf_counter()-start
     check = ''
-    if args.verify:
-      # Keep the existing half-cache threshold; float32 uses a tighter bound.
-      rtol,atol = (2e-4,2e-4) if args.kv_dtype == 'float32' else (1e-3,5e-3)
-      np.testing.assert_allclose(logits,expected,rtol=rtol,atol=atol,equal_nan=False)
-      if token != int(expected.argmax()): raise AssertionError('NPU and CPU greedy tokens differ')
-      check = f', CPU logits/token PASS (max error {np.max(np.abs(logits-expected)):.4g})'
+    # Keep CPU validation outside the timed phase, and record its outcome separately.
+    rtol,atol = ((2e-4,2e-4) if args.kv_dtype == 'float32' else (1e-3,5e-3)) if args.verify else (None,None)
+    max_error,token_match = None,None
+    try:
+      if not np.isfinite(logits).all(): raise RuntimeError('non-finite model logits')
+      token = int(logits.argmax())  # Tokenization and greedy token selection run on the host.
+      if args.verify:
+        max_error = float(np.max(np.abs(logits-expected)))
+        if not np.isfinite(max_error): max_error = None
+        token_match = token == int(expected.argmax())
+        np.testing.assert_allclose(logits,expected,rtol=rtol,atol=atol,equal_nan=False)
+        if not token_match: raise AssertionError('NPU and CPU greedy tokens differ')
+        check = f', CPU logits/token PASS (max error {max_error:.4g})'
+    except BaseException as error:
+      if profile is not None:
+        profile.record_validation('failed',rtol=rtol,atol=atol,max_error=max_error,token_match=token_match,error=error)
+      raise
+    if profile is not None and args.verify:
+      profile.record_validation('passed',rtol=rtol,atol=atol,max_error=max_error,token_match=token_match)
     print(f'token {step+1}: {tok.decode([token])!r}, {elapsed:.2f}s including compile/staging/readback{check}',flush=True)
     if tok.is_end(token): break
     generated.append(token)

@@ -211,12 +211,24 @@ class TestXDNAGemm(unittest.TestCase):
         self.assertEqual(packet,b'\xa5'*16)
 
   def test_tile_memory_bound(self):
-    for shape in ((1,1,1),(1,1536,576),(16,1536,576),(5,67,129),(100000,100000,100000)):
+    for shape in ((1,1,1),(1,1536,576),(16,1536,576),(5,67,129),(5,2000,2),(4,25,2),(100000,100000,100000)):
       tm,tn,tk,aoff,boff,size = gemm_layout(shape)
       self.assertLessEqual(aoff+tm*tk*4,boff)
       self.assertLessEqual(boff+tk*tn*4,size)
+      self.assertLessEqual(tm*tn*4,size)
       self.assertLessEqual(size,16384)
       self.assertEqual(size%64,0)
+
+  def test_small_k_packet_reserves_complete_output(self):
+    # With K=2 the output tile can exceed the input packet. This shape is large
+    # enough for the streaming GEMM path, whose FIFO must hold both directions.
+    meta = match_gemm(matrix_uops(5,2000,2))
+    self.assertIsNotNone(meta)
+    self.assertEqual(unpack_kernel(test_xdna.TestXDNACompilerContract.executable(meta))[0],meta)
+    tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'])
+    self.assertGreater(tm*tn*4,boff+tk*tn*4)
+    self.assertLessEqual(tm*tn*4,size)
+    self.assertEqual(gemm_packet_count(meta['gemm']),126)
 
   def test_split_reduction_preserves_address_order(self):
     meta = match_gemm(matrix_uops(4,576,576,transpose_b=True,split_k=64))

@@ -283,6 +283,7 @@ class TestXDNAHardware(unittest.TestCase):
     raw = Device['XDNA'].raw
     original_gemm = XDNAProgram._gemm
     for m,k,n,at,bt in [(1,576,1536,False,False),(16,576,1536,False,False),
+                         (5,2,2000,False,False),
                          (5,129,67,False,True),(5,129,67,True,False),(5,129,67,True,True)]:
       with self.subTest(shape=(m,k,n),transpose=(at,bt)):
         a,b = rng.normal(size=(m,k)).astype(np.float32),rng.normal(size=(k,n)).astype(np.float32)

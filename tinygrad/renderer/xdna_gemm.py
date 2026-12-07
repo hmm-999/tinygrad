@@ -11,7 +11,7 @@ def gemm_layout(shape):
   tm, tn, tk = min(4,m), min(32,n), min(64,k)
   aoff = 64
   boff = round_up(aoff+tm*tk*4,64)
-  return tm, tn, tk, aoff, boff, round_up(boff+tk*tn*4,64)
+  return tm, tn, tk, aoff, boff, round_up(max(boff+tk*tn*4,tm*tn*4),64)
 
 def validate_gemm(meta):
   if set(meta) != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')

@@ -179,6 +179,9 @@ results are checked with tolerances against independent references.
 - GEMM submits up to **16 packets per driver command**, with separate **256 KiB**
   input/output host BOs. The tile consumes one packet at a time, so tile SRAM use
   does not grow. Other kernels retain their smaller BOs and cache-sync footprint.
+  Packet sizing covers both input storage and the complete output tile. Small-K
+  matrices can have a larger output than input; `[5,2] @ [2,2000]` is a regression
+  case for this bound.
 - Automatic loop upcasting is disabled for XDNA's scalar path because duplicating
   transcendental expressions can overflow instruction memory. Explicit kernel
   options and beam-search candidates remain subject to the compiler's limits.
@@ -531,15 +534,16 @@ not their results. FastFlowLM's generic decoder still streams weights from DDR
 for each layer invocation; its parallel tile layout, packed low-precision weights,
 and overlapped DMA are substantial differences from our scalar float32 path.
 
-The pinned Peano toolchain can compile an AIE2P vector prototype using
+The pinned Peano toolchain compiles the experimental AIE2P vector kernels using
 `mul_elem_32_accuracy_safe` from `<aie2pintrin.h>` without a host runtime library.
 That multiply decomposes FP32 operands into BF16 components; it is not a promise
-of IEEE-identical FP32 behavior. AMD documents
+of IEEE-identical FP32 behavior. The hardware experiments below confirm numerical
+differences, so the normal backend retains its existing scalar path. AMD documents
 [FP32 emulation](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Emulating-FP32-Multiplication-on-AIE-ML),
 [subnormal flushing](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Impact-of-Sub-Normal-Flushing-to-Zero),
 and [accumulator limitations](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Effect-of-Hardware-Accumulator).
-The current backend keeps scalar arithmetic unchanged. Vector modes need separate
-cancellation, exponent-boundary, exceptional-value, and full-model validation.
+Both scalar and vector results need cancellation, exponent-boundary,
+exceptional-value, and full-model validation.
 
 ### How embedding lookup fits
 
@@ -556,6 +560,134 @@ zeros for invalid IDs. Row selection stays on the NPU; Python performs bounded
 byte movement. The protocol resets selected rows for every token batch, preserves
 float32 storage bits, and handles row and feature tails. Tests cover negative,
 out-of-range, repeated, and changing JIT indices, plus corrupt device requests.
+
+## Repeatable performance and precision experiments
+
+The [matrix benchmark](../../examples/xdna_bench.py) performs three warmup calls,
+including compilation and JIT capture, then records five replay samples per shape.
+Every sample uses the existing NumPy tolerance, and a changed-input replay checks
+for stale output. It reports all samples, median, range, and maximum absolute
+error. Upload and CPU-reference computation are outside the timed region;
+staging, synchronization, and output readback are inside it.
+
+```sh
+nix develop
+python -m examples.xdna_bench --repeats 5 --output /tmp/xdna-bench.json
+python -m examples.xdna_llm --model /tmp/smollm2-135m-instruct \
+  --verify --tokens 4 --max-context 1024 --kv-dtype float32 \
+  --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
+  --profile /tmp/xdna-profile.json
+```
+
+The optional [profiler](../../examples/xdna_profile.py) records each inference phase
+by GEMM, gather, windowed, and generic programs. `raw_run_s` includes synchronization,
+submission, and waiting; it is **not device-only compute time**. `other_program_s`
+is the remaining program time, including packing/copies/checks/control flow.
+`other_inference_s` includes graph preparation and compilation outside programs.
+The timings are nested, so do not add `raw_run_s` to inclusive program time.
+CPU validation runs outside the timed phase and has a separate saved pass/fail
+status, tolerances, maximum error, and greedy-token comparison. Profiling restores
+its hooks even after failure and includes its own measurement overhead.
+
+With the same 17-token prompt and float32 cache, all four scalar model steps passed.
+The measured breakdown was:
+
+| Phase | Total | GEMM | Windowed | Generic | Outside programs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prefill | 179.052 s | 170.667 s | 4.389 s | 2.562 s | 1.428 s |
+| JIT decode replay | 24.971 s | 17.267 s | 6.447 s | 0.739 s | 0.516 s |
+
+Gather took under 0.01 s in each phase. GEMM accounts for about 95% of prefill
+and 69% of replay. Replay uses 4,194 matrix submissions and 17,760 windowed
+submissions. Faster matrix arithmetic is a measured opportunity, while reducing
+the many windowed submissions remains separate work.
+
+### Experimental vector comparisons
+
+These tools are isolated from the normal renderer/runtime defaults:
+
+```sh
+# Build only unless --run is supplied. Exit 2 reports numerical differences.
+python -m extra.xdna.fp32_probe --run --reuse --report /tmp/xdna-fp32.json
+# Same host packing and DMA geometry, three warmups and five timed pairs.
+python -m extra.xdna.vector_bench --run
+# The model experiment always enables full-logit CPU verification.
+python -m extra.xdna.vector_llm --run --model /tmp/smollm2-135m-instruct \
+  --tokens 4 --max-context 1024 --kv-dtype float32 --profile /tmp/xdna-vector-model.json \
+  --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the'
+```
+
+The [primitive probe](../../extra/xdna/fp32_probe.py) and its
+[tile code](../../extra/xdna/fp32_probe.cpp) compare 10,279 triples: ordinary finite
+values, random bit patterns, subnormals, exponent boundaries, cancellation,
+infinities, NaNs, and signed zeros. It records input/output bits and compares both
+paths against independently rounded host FP32. Signed-zero differences are counted;
+different NaN payloads are reported separately from numerical mismatches. This
+is an adversarial diagnostic set, not an estimate of a model's error rate.
+
+On this NPU, safe vector multiplication differs even for ordinary finite inputs:
+`0x3faf265d * 0x3f3b64f5` produces `0x3f803618`, while scalar multiplication
+produces `0x3f803619` (one ULP). Some large finite inputs produce unexpected NaNs,
+and some tiny nonzero results become zero. Testing default, convergent-even, and
+floor rounding did not eliminate the differences. Scalar multiplication matched
+host FP32 numerically across the dataset. However, **the existing scalar adder
+also uses the hardware accumulator**: it matched vector addition but differed
+from host IEEE addition in 1,089 diagnostic cases, including subnormal flushing
+and cancellation. Model tolerance checks do not establish universal IEEE behavior.
+
+The [matrix experiment](../../extra/xdna/vector_bench.py) preserves K order and uses
+separate safe multiplication and addition across 32 output lanes. Partial-width
+packets use scalar arithmetic; the vector accumulator is 64-byte aligned. Both
+paths use identical packing and batch sizes. Five paired wall-time samples after
+three warmups gave these medians on seeded normally distributed float32 inputs:
+
+| Matrix dimensions M/K/N | Scalar | Vector candidate | Speed ratio |
+| --- | ---: | ---: | ---: |
+| 1 / 576 / 1536 | 0.1068 s | 0.0454 s | 2.35× |
+| 16 / 576 / 1536 | 1.2588 s | 0.1992 s | 6.32× |
+| 1 / 576 / 49152 | 3.5235 s | 1.3820 s | 2.55× |
+| 5 / 129 / 67 | 0.00586 s | 0.00286 s | 2.05× |
+
+All these matrix samples passed `rtol=3e-4, atol=2e-4` against NumPy. They are
+raw GEMM program timings including host transport, not full-model token rates.
+Source, toolchain/flags, PDI/instruction hashes, warmups, individual samples, and
+CPU errors are retained in the artifact directory for reproduction.
+
+The first full-model vector experiment did **not** pass the unchanged
+`rtol=2e-4, atol=2e-4` gate: 48,941 of 49,152 prefill logits exceeded tolerance,
+with maximum absolute error 0.5096, despite matching the next greedy token.
+Its faster 49-second prefill is therefore not a validated model speedup.
+The normal backend does not select this candidate. The explicit model wrapper
+records failed validation and stops; no tolerance is widened to accept it.
+
+Two controls then passed the same prefill gate with maximum logit error
+0.00006962: a run using `XDNA_CONTEXT_CACHE=1` (91.99 s), and a diagnostic that
+reran each matrix with scalar arithmetic before restoring the vector result.
+All 211 paired matrix outputs were locally within tolerance (maximum absolute
+difference 0.00001526). The extra execution/context changes altered the full-model
+outcome, so the first failure cannot yet be attributed to accumulating FP32
+rounding error. Context reuse, placement, and timing require further isolation.
+These single-prefill controls do not establish verified vector decoding or a
+production-safe default.
+
+A control that waited for both input and output DMA also passed prefill. However,
+a subsequent repeat of the original two-context path, without that extra wait,
+passed all four model steps as well. Therefore neither extra waiting nor reducing
+the context cache is established as a fix for the initial failure. The passing
+repeat completed ` capital of Italy.` with these profiled wall times:
+
+| Phase | Scalar | Experimental vector | Vector maximum logit error |
+| --- | ---: | ---: | ---: |
+| Prefill | 179.052 s | 41.610 s | 0.00006962 |
+| First decode | 26.238 s | 16.901 s | 0.00004101 |
+| JIT capture | 26.267 s | 16.164 s | 0.00006247 |
+| JIT replay | 24.971 s | 15.262 s | 0.00004679 |
+
+The repeat demonstrates a possible end-to-end benefit on this prompt, not reliable
+accuracy across runs or inputs. The initial unexplained failure and independently
+reproduced primitive numerical differences remain recorded. The vector path stays
+an explicitly requested diagnostic experiment with mandatory CPU verification;
+it is not selected by `DEV=XDNA` or by the ordinary LLM example.
 
 ## Validation and debugging
 

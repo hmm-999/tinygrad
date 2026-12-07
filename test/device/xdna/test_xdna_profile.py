@@ -1,0 +1,134 @@
+import contextlib, io, json, pathlib, tempfile, unittest
+from unittest.mock import patch
+from examples.xdna_profile import XDNAProfile
+from tinygrad.runtime.ops_xdna import XDNAProgram
+from tinygrad.runtime.support.xdna import XDNA
+
+class TestXDNAProfile(unittest.TestCase):
+  def setUp(self):
+    directory = tempfile.TemporaryDirectory()
+    self.addCleanup(directory.cleanup)
+    self.path = pathlib.Path(directory.name)/'profile.json'
+    self.now = 0.0
+    clock = patch('examples.xdna_profile.time.perf_counter',side_effect=lambda:self.now)
+    clock.start()
+    self.addCleanup(clock.stop)
+    self.raw = XDNA.__new__(XDNA)
+
+  def program(self,category):
+    program = XDNAProgram.__new__(XDNAProgram)
+    program.meta = {} if category == 'generic' else {category:{}}
+    return program
+
+  def test_categories_nested_timings_and_unmodified_calls(self):
+    sentinel = object()
+    observed = []
+    def load(raw,*args,**kwargs):
+      self.assertIs(raw,self.raw)
+      observed.append(('load',args,kwargs))
+      self.now += 2
+      return sentinel
+    def run(raw,*args,**kwargs):
+      self.assertIs(raw,self.raw)
+      observed.append(('run',args,kwargs))
+      self.now += 3
+      return sentinel
+    def call(program,*args,**kwargs):
+      observed.append(('program',args,kwargs))
+      self.assertIs(self.raw.load(b'pdi',b'inst',columns=2),sentinel)
+      self.now += 1
+      self.assertIs(self.raw.run([sentinel],timeout_ms=123),sentinel)
+      self.now += 4
+      return sentinel
+    with patch.object(XDNAProgram,'__call__',call), patch.object(XDNA,'load',load), patch.object(XDNA,'run',run):
+      profile = XDNAProfile(self.path,{'context_cache':2})
+      with contextlib.redirect_stdout(io.StringIO()), profile.phase('prefill',input_tokens=17):
+        self.now += 3
+        for category in ('gemm','gather','window','generic'):
+          self.assertIs(self.program(category)(sentinel,wait=True),sentinel)
+        self.now += 2
+      self.assertIs(XDNAProgram.__call__,call)
+      self.assertIs(XDNA.load,load)
+      self.assertIs(XDNA.run,run)
+    report = json.loads(self.path.read_text())
+    phase = report['phases'][0]
+    self.assertEqual(report['metadata'],{'context_cache':2})
+    self.assertEqual((phase['wall_s'],phase['program_wall_s'],phase['other_inference_s']),(45,40,5))
+    self.assertEqual(phase['input_tokens'],17)
+    self.assertEqual(phase['validation'],{'status':'not_checked'})
+    for category in phase['categories'].values():
+      self.assertEqual(category,{'calls':1,'failures':0,'wall_s':10,'raw_load_calls':1,'raw_load_s':2,
+                                 'raw_run_calls':1,'raw_run_s':3,'other_program_s':5})
+    self.assertEqual(observed,[('program',(sentinel,),{'wait':True}),('load',(b'pdi',b'inst'),{'columns':2}),
+                               ('run',([sentinel],),{'timeout_ms':123})]*4)
+
+  def test_failed_program_is_recorded_and_hooks_are_restored(self):
+    error = RuntimeError('driver failed')
+    def run(raw,*args,**kwargs):
+      self.now += 2
+      raise error
+    def call(program):
+      self.now += 1
+      self.raw.run([])
+    load = XDNA.load
+    with patch.object(XDNAProgram,'__call__',call), patch.object(XDNA,'run',run):
+      profile = XDNAProfile(self.path,{})
+      with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(RuntimeError) as caught:
+        with profile.phase('decode_replay'): self.program('gemm')()
+      self.assertIs(caught.exception,error)
+      self.assertIs(XDNAProgram.__call__,call)
+      self.assertIs(XDNA.load,load)
+      self.assertIs(XDNA.run,run)
+      self.assertFalse(profile.active)
+      # A later phase is independent and replaces the JSON with the complete history.
+      with contextlib.redirect_stdout(io.StringIO()), profile.phase('empty'): self.now += 4
+    phases = json.loads(self.path.read_text())['phases']
+    self.assertEqual([phase['status'] for phase in phases],['error','ok'])
+    self.assertEqual(phases[0]['error'],'RuntimeError')
+    self.assertEqual(phases[0]['categories']['gemm']['failures'],1)
+    self.assertEqual(phases[0]['categories']['gemm']['raw_run_calls'],1)
+    self.assertEqual(phases[0]['categories']['gemm']['raw_run_s'],2)
+    self.assertEqual(phases[1]['other_inference_s'],4)
+
+  def test_profile_write_failure_does_not_replace_program_error(self):
+    error = RuntimeError('original failure')
+    original = XDNAProgram.__call__,XDNA.load,XDNA.run
+    profile = XDNAProfile(self.path/'missing'/'profile.json',{})
+    with self.assertRaises(RuntimeError) as caught:
+      with profile.phase('prefill'): raise error
+    self.assertIs(caught.exception,error)
+    self.assertIn('Could not save XDNA profile',error.__notes__[0])
+    self.assertEqual((XDNAProgram.__call__,XDNA.load,XDNA.run),original)
+    self.assertFalse(profile.active)
+
+  def test_validation_is_recorded_separately_without_changing_phase_timings(self):
+    profile = XDNAProfile(self.path,{})
+    with contextlib.redirect_stdout(io.StringIO()), profile.phase('prefill'): self.now += 3
+    profile.record_validation('passed',rtol=2e-4,atol=2e-4,max_error=1e-5,token_match=True)
+    phase = json.loads(self.path.read_text())['phases'][0]
+    self.assertEqual(phase['validation'],{'status':'passed','rtol':2e-4,'atol':2e-4,'max_error':1e-5,'token_match':True})
+    with contextlib.redirect_stdout(io.StringIO()), profile.phase('decode_eager'): self.now += 4
+    error = AssertionError('CPU mismatch')
+    profile.record_validation('failed',rtol=2e-4,atol=2e-4,max_error=1.0,token_match=False,error=error)
+    phases = json.loads(self.path.read_text())['phases']
+    self.assertEqual([phase['wall_s'] for phase in phases],[3,4])
+    self.assertEqual([phase['status'] for phase in phases],['ok','ok'])
+    self.assertEqual([phase['validation']['status'] for phase in phases],['passed','failed'])
+    self.assertEqual(phases[1]['validation'],{'status':'failed','rtol':2e-4,'atol':2e-4,'max_error':1.0,
+                                            'token_match':False,'error':'AssertionError'})
+
+  def test_validation_write_failure_preserves_original_error(self):
+    profile = XDNAProfile(self.path,{})
+    with contextlib.redirect_stdout(io.StringIO()), profile.phase('prefill'): self.now += 3
+    error = AssertionError('CPU mismatch')
+    with patch.object(pathlib.Path,'write_text',side_effect=OSError('write failed')):
+      with self.assertRaises(AssertionError) as caught:
+        try: raise error
+        except AssertionError as exc:
+          profile.record_validation('failed',max_error=1.0,token_match=False,error=exc)
+          raise
+    self.assertIs(caught.exception,error)
+    self.assertIn('Could not save XDNA validation',error.__notes__[0])
+    self.assertEqual(profile.report['phases'][-1]['validation']['status'],'failed')
+
+if __name__ == '__main__': unittest.main()
