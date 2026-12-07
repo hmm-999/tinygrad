@@ -189,11 +189,15 @@ class XDNAProgram(Program['XDNADevice']):
     m,n,_ = g['shape']
     itemsize = gemm_input_itemsize(g)
     tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'],itemsize,g.get('tile_k',64))
+    output_size = self.meta.get('output_size',size)
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
     abase,bbase = g['bases']
     batch = self.meta['batch']
     inp,out = (self.dev.packet_in,self.dev.packet_out) if batch == 1 else (self.dev.batch_in,self.dev.batch_out)
+    # The driver syncs whole buffer objects. A batch of compact FP32 result
+    # tiles fits the existing single-packet output allocation.
+    if output_size < size and batch*output_size <= MAX_PACKET_BYTES: out = self.dev.packet_out
     axes = reduction_axes(g)
     k_packets = prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
     elapsed,used = 0.0,0
@@ -201,14 +205,14 @@ class XDNAProgram(Program['XDNADevice']):
     finished:list[tuple[int,int,int,int,int]] = []
     def dispatch():
       inp.write(packet)
-      out.write(b'\xa5'*len(packet))
+      out.write(b'\xa5'*(batch*output_size))
       start = time.perf_counter()
       self.dev.raw.run([inp,out],timeout_ms=10000 if timeout is None else timeout)
       duration = time.perf_counter()-start
-      result = out.read(used*size)
+      result = out.read(used*output_size)
       for slot,row,col,rows,cols in finished:
         for r in range(rows):
-          begin = slot*size+r*tn*4
+          begin = slot*output_size+r*tn*4
           ctypes.memmove(c+4*((row+r)*n+col),result[begin:begin+cols*4],cols*4)
       return duration
     for row in range(0,m,tm):

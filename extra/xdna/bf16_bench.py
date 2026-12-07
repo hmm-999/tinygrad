@@ -59,7 +59,7 @@ def build(case:str,mode:str,root:pathlib.Path):
   marker.unlink(missing_ok=True)
   (directory/'kernel.json').write_text(source+'\n')
   (directory/'kernel.cpp').write_text(json.loads(source)['source'])
-  (directory/'design.mlir').write_text(tile_program(meta['size'],meta['batch']))
+  (directory/'design.mlir').write_text(tile_program(meta['size'],meta['batch'],meta.get('output_size')))
   executable = compiler.compile(source)
   _,pdi,inst = unpack_kernel(executable)
   data = dict(zip(files,(executable,pdi,inst)))

@@ -668,7 +668,7 @@ existing backends, not peak silicon capabilities or FastFlowLM. GPU backend and
 driver code were left unchanged. The single-term BF16 full-model failures described above
 remain failed results and are excluded from validated throughput comparisons.
 
-On the NPU, three-term BF16 projections with 192-deep tiles generated the same
+On the NPU, three-term BF16 projections with 192-deep tiles (`d198acf7e`) generated the same
 eight tokens. All 49,152 logits and the greedy token passed the same-precision
 CPU comparison on all eight steps (`rtol=2e-4, atol=2e-4`, largest absolute
 difference 0.00004673). A separate CPU check compared the three-term arithmetic
@@ -677,23 +677,30 @@ checks passed there too, with a largest absolute difference of 0.00008011.
 The checkpoint, prompt, cache and timing scope matched the FP32 run above.
 This was one timed run per configuration.
 
-| Raw XDNA on SmolLM2-135M | FP32 | Three-term BF16 |
-| --- | ---: | ---: |
-| Prefill, 17 input tokens | 175.30 s | 90.54 s |
-| Median warm decode, five replays | 21.22 s/token | 11.75 s/token |
-| GEMM driver submissions per decode token | 4,194 | 1,458 |
+| Raw XDNA on SmolLM2-135M | FP32 | Three-term BF16 | Three-term BF16 with compact output |
+| --- | ---: | ---: | ---: |
+| Prefill, 17 input tokens | 175.30 s | 90.54 s | 73.19 s |
+| Median warm decode, five replays | 21.22 s/token | 11.75 s/token | 10.10 s/token |
+| GEMM driver submissions per decode token | 4,194 | 1,458 | 1,458 |
 
-Warm decode ranged from 11.64 to 11.94 s/token (median 0.085 tokens/s).
-Each decode used 211 BF16 matrix multiplications on a single compute tile.
-In the median replay, matrix programs took about 6.4 s, including host packing,
-driver submission and readback. The profile also records windowed and generic
-programs so the remaining decode time can be measured separately.
+With compact output, warm decode ranged from 10.00 to 10.41 s/token (median
+0.099 tokens/s). All eight full-logit checks passed again, with the same greedy
+tokens and maximum absolute differences at each step. The median replay spent
+5.03 s in the 211 matrix programs, 2.34 s in windowed programs and 2.03 s in
+generic programs. These times include host work, submission and readback. All
+three configurations used one NPU compute tile.
+
+An intermediate run used the compact output FIFO with the original 256 KiB
+output buffer. It passed all eight checks at 77.02 s prefill and a 10.40 s
+decode median. The two compact configurations had overlapping decode ranges.
+Their prefill matrix-program times were 56.26 and 56.45 s respectively.
+Variable graph preparation and compilation costs affect the overall prefill.
 
 ```sh
 nix develop -c python -m examples.xdna_llm --device XDNA --model /tmp/smollm2-135m-instruct \
   --linear-dtype bfloat16-residual --tokens 8 --max-context 1024 --kv-dtype float32 --verify \
   --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
-  --profile /tmp/xdna-residual-final-npu.json
+  --profile /tmp/xdna-compact-staging-npu.json
 ```
 
 The matching matrix runs used seed 42, three synchronized warmups and five timed
@@ -850,6 +857,22 @@ The renderer selects K=192 for BF16 matrices with at least 32 columns and an
 innermost reduction extent divisible by 192. Four activation rows, 32 weight
 columns and the header fit in 13,888 bytes at that depth. Other shapes and
 existing executables without a `tile_k` field use the original K limit of 64.
+
+The compiler sizes the output FIFO for the FP32 accumulator tile. For one
+token's three BF16 terms this takes 384 bytes (3 rows × 32 columns × 4 bytes).
+The input FIFO still carries 13,504 bytes of operands and headers. The shim
+DMA transfers 16 slots per full batch in each direction, with independent
+slot sizes. Older binaries without `output_size` use their original stride.
+The runtime requests whole-buffer synchronization around each submission.
+It uses the existing 16 KiB output buffer for compact result batches, reducing
+the requested output synchronization range from 256 KiB to 16 KiB.
+
+Five alternating NPU runs per layout isolated the FIFO change by keeping the
+256 KiB host output buffer, three-term activations and BF16 weights identical.
+The median time for the 576-to-1,536 decode projection fell from 37.80 to
+29.59 ms. The 49,152-column vocabulary head fell from 1.353 to 1.095 s.
+Both layouts used the same packet counts and returned matching FP32 bits,
+including after replacing the input activations.
 
 For the original 64-deep layout, any active value outside the guard sends the
 whole packet through scalar FP32 multiplication after bit-preserving widening.

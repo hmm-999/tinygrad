@@ -20,8 +20,10 @@ def gemm_layout(shape, input_itemsize=4, tile_k=64):
   boff = round_up(aoff+tm*tk*input_itemsize,64)
   return tm, tn, tk, aoff, boff, round_up(max(boff+tk*tn*input_itemsize,tm*tn*4),64)
 
+def gemm_output_size(shape): return round_up(min(4,shape[0])*min(32,shape[1])*4,64)
+
 def validate_gemm(meta):
-  if set(meta) != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
+  if set(meta)-{'output_size'} != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
   if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype','tile_k'} != {'shape','roles','strides','bases'}:
@@ -34,6 +36,8 @@ def validate_gemm(meta):
       not all(integers(s,2) for s in g['strides']): raise ValueError('invalid GEMM strides')
   if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'],input_itemsize,g.get('tile_k',64))[-1]:
     raise ValueError('invalid GEMM packet size')
+  if 'output_size' in meta and (input_itemsize != 2 or type(meta['output_size']) is not int or meta['output_size'] != gemm_output_size(g['shape'])):
+    raise ValueError('invalid GEMM output packet size')
   if not isinstance(params,list) or len(params) != 3: raise ValueError('invalid GEMM parameters')
   a,b,c = g['roles']
   for i,p in enumerate(params):
@@ -142,7 +146,9 @@ def match_gemm(uops:list[UOp]):
                 'size':gemm_layout((m,n,k),input_itemsize,tile_k)[-1], 'batch':MAX_GEMM_BATCH}
         if input_itemsize == 2: meta['gemm']['input_dtype'] = 'bfloat16'
         if len(reds) > 1: meta['gemm']['k_axes'] = [[bounds[r],ass[r],bs[r]] for r in reds]
-        if tile_k != 64: meta['gemm']['tile_k'] = tile_k
+        if tile_k != 64:
+          meta['gemm']['tile_k'] = tile_k
+          meta['output_size'] = gemm_output_size((m,n,k))
         validate_gemm(meta)
         return meta
   except (NotImplementedError,ValueError): return None
@@ -221,7 +227,7 @@ extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
   const unsigned short *a = (const unsigned short*)(in+{aoff}), *b = (const unsigned short*)(in+{boff});
   if (header[3]) for (int i=0; i<{tm*tn}; i++) accumulator[i]=0.0f;
   {vector if native else scalar}
-  for (unsigned int i=0; i<{size}; i++) out[i]=0;
+  for (unsigned int i=0; i<{meta.get('output_size',size)}; i++) out[i]=0;
   for (unsigned int m=0; m<header[0]; m++)
     for (unsigned int n=0; n<header[1]; n++) ((float*)out)[m*{tn}+n]=accumulator[m*{tn}+n];
 }}

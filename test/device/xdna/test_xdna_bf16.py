@@ -8,7 +8,7 @@ from tinygrad.dtype import to_storage_scalar
 from tinygrad.helpers import Target
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.renderer.xdna import XDNARenderer
-from tinygrad.renderer.xdna_gemm import gemm_layout, render_gemm, validate_gemm
+from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm, validate_gemm
 from tinygrad.runtime.ops_xdna import XDNAProgram, pack_rectangle
 from tinygrad.runtime.support.xdna import XDNA
 from tinygrad.uop.ops import KernelInfo, Ops, UOp
@@ -258,6 +258,10 @@ class TestXDNABF16(unittest.TestCase):
         self.assertEqual(bytes(source),source_bytes)
 
   def test_split_bf16_gemm_runtime_to_compiled_scalar_packets(self):
+    for compact in (False,True):
+      with self.subTest(compact=compact): self.check_split_bf16_packets(compact)
+
+  def check_split_bf16_packets(self, compact):
     import numpy as np
     m,n,k,segments,depth = 5,67,135,5,27
     shape = [m,n,k]
@@ -267,32 +271,35 @@ class TestXDNABF16(unittest.TestCase):
             'params':[{'buffer_size':count*width,'scalar':False,'write':i == 0}
                       for i,(count,width) in enumerate(((m*n,4),(m*k,2),(k*n,2)))],
             'size':size,'batch':16}
+    if compact: meta['output_size'] = gemm_output_size(shape)
+    output_size = meta.get('output_size',size)
     validate_gemm(meta)
     source = json.loads(render_gemm(meta,native_bf16=False))['source']
-    kernel = self.compile_source(source,'tinygrad_kernel',[UOp.param(i,dtypes.uint8,(16*size,)) for i in range(2)],cxx=True)
+    kernel = self.compile_source(source,'tinygrad_kernel',[UOp.param(i,dtypes.uint8,(16*s,)) for i,s in enumerate((size,output_size))],cxx=True)
     class Packet:
-      def __init__(self): self.data = bytearray(16*size)
+      def __init__(self, length): self.data = bytearray(length)
       def write(self,data):
         if len(data) > len(self.data): raise AssertionError('packet write outside allocation')
         self.data[:len(data)] = data
       def read(self,length):
         if length > len(self.data): raise AssertionError('packet read outside allocation')
         return bytes(self.data[:length])
-    dev = SimpleNamespace(batch_in=Packet(),batch_out=Packet())
+    dev = SimpleNamespace(batch_in=Packet(16*size),batch_out=Packet(16*size),packet_out=Packet(16*output_size))
+    out = dev.packet_out if compact else dev.batch_out
     submissions = []
     def run(buffers,timeout_ms):
-      self.assertEqual(buffers,[dev.batch_in,dev.batch_out])
+      self.assertEqual(buffers,[dev.batch_in,out])
       self.assertEqual(timeout_ms,321)
-      self.assertEqual(dev.batch_out.data,bytearray(b'\xa5')*(16*size))
+      self.assertEqual(out.data,bytearray(b'\xa5')*(16*output_size))
       before = bytes(dev.batch_in.data)
       src = ctypes.addressof((ctypes.c_ubyte*len(dev.batch_in.data)).from_buffer(dev.batch_in.data))
-      dst = ctypes.addressof((ctypes.c_ubyte*len(dev.batch_out.data)).from_buffer(dev.batch_out.data))
+      dst = ctypes.addressof((ctypes.c_ubyte*len(out.data)).from_buffer(out.data))
       headers = []
       for slot in range(16):
         header = struct.unpack_from('<4I',dev.batch_in.data,slot*size)
         headers.append(header)
         if header == (0,0,0,0): self.assertEqual(dev.batch_in.data[slot*size:(slot+1)*size],bytes(size))
-        kernel(src+slot*size,dst+slot*size)
+        kernel(src+slot*size,dst+slot*output_size)
       self.assertEqual(bytes(dev.batch_in.data),before)
       submissions.append(headers)
     dev.raw = SimpleNamespace(run=run)

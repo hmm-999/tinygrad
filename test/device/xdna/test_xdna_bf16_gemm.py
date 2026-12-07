@@ -1,7 +1,7 @@
 import copy, ctypes, json, os, pathlib, shutil, struct, subprocess, tempfile, unittest
 import numpy as np
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.renderer.xdna_gemm import bf16_native_guard_source, gemm_input_itemsize, gemm_layout, gemm_packet_count
+from tinygrad.renderer.xdna_gemm import bf16_native_guard_source, gemm_input_itemsize, gemm_layout, gemm_output_size, gemm_packet_count
 from tinygrad.renderer.xdna_gemm import match_gemm, render_gemm, validate_gemm
 from tinygrad.uop.ops import Ops, UOp
 
@@ -85,6 +85,11 @@ class TestXDNABF16Gemm(unittest.TestCase):
     self.assertEqual(g['tile_k'],192)
     self.assertEqual(gemm_packet_count(g),144)
     self.assertLessEqual(meta['size'],16384)
+    self.assertEqual(meta['output_size'],256)
+    for size in (True,0,64,257,meta['size']):
+      with self.subTest(output_size=size), self.assertRaises(ValueError): validate_gemm({**meta,'output_size':size})
+    del meta['output_size']
+    validate_gemm(meta)  # older deep-tile binaries used the input size in both directions
     del g['tile_k']
     with self.assertRaises(ValueError): validate_gemm(meta)  # old layout with new size
     meta['size'] = gemm_layout(g['shape'],2)[-1]
@@ -146,6 +151,8 @@ class TestXDNABF16Gemm(unittest.TestCase):
         with self.subTest(n=n,native=native):
           meta = match_gemm(bf16_matrix_uops(5,n,65))
           tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'],2)
+          if n == 67: meta['output_size'] = gemm_output_size(meta['gemm']['shape'])
+          output_size = meta.get('output_size',size)
           source = json.loads(render_gemm(meta,native_bf16=native))['source']
           source += '''extern "C" unsigned int widen(unsigned short bits) {
   union { float f; unsigned int u; } value = {tg_bf16(bits)};
@@ -162,7 +169,7 @@ class TestXDNABF16Gemm(unittest.TestCase):
             self.assertEqual(dll.widen(bits),bits<<16)
           kernel = dll.tinygrad_kernel
           kernel.argtypes,kernel.restype = [ctypes.c_void_p,ctypes.c_void_p],None
-          inp,out = bytearray([0xa5])*(size+128),bytearray([0xa5])*(size+128)
+          inp,out = bytearray([0xa5])*(size+128),bytearray([0xa5])*(output_size+128)
           src = ctypes.addressof((ctypes.c_ubyte*len(inp)).from_buffer(inp))+64
           dst = ctypes.addressof((ctypes.c_ubyte*len(out)).from_buffer(out))+64
           acc = np.zeros((tm,tn),dtype=np.float32)
@@ -178,13 +185,13 @@ class TestXDNABF16Gemm(unittest.TestCase):
             if header[3]: acc.fill(0)
             if header[0]: acc[:rows,:cols] += a[:rows,:header[2]]@b[:header[2],:cols]
             original = bytes(inp)
-            out[64:64+size] = bytes([0xa5])*size
+            out[64:64+output_size] = bytes([0xa5])*output_size
             kernel(src,dst)
-            expected = np.zeros(size//4,dtype=np.float32)
+            expected = np.zeros(output_size//4,dtype=np.float32)
             if header[0]: expected[:tm*tn].reshape(tm,tn)[:rows,:cols] = acc[:rows,:cols]
-            np.testing.assert_array_equal(np.frombuffer(out,dtype=np.float32,count=size//4,offset=64),expected)
+            np.testing.assert_array_equal(np.frombuffer(out,dtype=np.float32,count=output_size//4,offset=64),expected)
             self.assertEqual(bytes(inp),original)
             self.assertEqual(out[:64],bytearray([0xa5])*64)
-            self.assertEqual(out[64+size:],bytearray([0xa5])*64)
+            self.assertEqual(out[64+output_size:],bytearray([0xa5])*64)
 
 if __name__ == '__main__': unittest.main()

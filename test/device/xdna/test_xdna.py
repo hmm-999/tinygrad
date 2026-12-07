@@ -180,6 +180,7 @@ class TestXDNACompilerContract(unittest.TestCase):
   def test_packet_capacity(self):
     for size in (0,63,16448):
       with self.assertRaises(ValueError): tile_program(size)
+      with self.assertRaises(ValueError): tile_program(64,output_size=size)
     self.assertIn('stack_size = 8192', tile_program(64))
     for batch in (0,17,True):
       with self.assertRaises(ValueError): tile_program(64,batch)
@@ -193,16 +194,17 @@ class TestXDNAHardware(unittest.TestCase):
     from tinygrad.helpers import Target
     from tinygrad.renderer import TinyELF
     from tinygrad.renderer.xdna import XDNACompiler
-    from tinygrad.renderer.xdna_gemm import gemm_layout, render_gemm
+    from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm
     from tinygrad.runtime.ops_xdna import XDNAProgram
     m,k,n = 3,576,67
     dev,compiler = Device['XDNA'],XDNACompiler()
     programs = []
-    for native in (False,True):
+    for native,compact in ((False,False),(True,False),(True,True)):
       meta = metadata(m,k,n)
       if native:
         meta['gemm']['tile_k'] = 192
         meta['size'] = gemm_layout((m,n,k),2,192)[-1]
+      if compact: meta['output_size'] = gemm_output_size((m,n,k))
       lib = compiler.compile_cached(render_gemm(meta,native_bf16=native))
       programs.append(XDNAProgram(dev,TinyELF(lib,'deep_tile',Target('XDNA'),signature(meta))))
     rng = np.random.default_rng(314)
@@ -214,13 +216,19 @@ class TestXDNAHardware(unittest.TestCase):
       results = []
       for program in programs:
         output = np.full(m*n+2,1234.5,np.float32)
+        end = program.meta.get('output_size',program.meta['size'])*program.meta['batch']
+        guard = bytes(range(64))
+        staging = dev.packet_out if 'output_size' in program.meta else dev.batch_out
+        staging.write(guard,end)
         program(a.ctypes.data,b.ctypes.data,output[1:-1].ctypes.data)
+        self.assertEqual(staging.read(len(guard),end),guard)
         np.testing.assert_array_equal(output[[0,-1]],1234.5)
         results.append(output[1:-1])
-      scalar,deep = results
-      np.testing.assert_array_equal(np.isnan(scalar),np.isnan(deep))
-      mask = ~np.isnan(scalar)
-      np.testing.assert_array_equal(scalar.view(np.uint32)[mask],deep.view(np.uint32)[mask])
+      scalar = results[0]
+      for deep in results[1:]:
+        np.testing.assert_array_equal(np.isnan(scalar),np.isnan(deep))
+        mask = ~np.isnan(scalar)
+        np.testing.assert_array_equal(scalar.view(np.uint32)[mask],deep.view(np.uint32)[mask])
 
   def check_bf16(self):
     import numpy as np
