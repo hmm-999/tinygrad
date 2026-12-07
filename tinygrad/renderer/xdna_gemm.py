@@ -1,8 +1,10 @@
 """Recognize scalar float32 matmuls and generate a bounded streaming tile kernel."""
 import itertools, json
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import prod, round_up
+from tinygrad.helpers import ceildiv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
+
+MAX_GEMM_BATCH = 16
 
 def gemm_layout(shape):
   m, n, k = shape
@@ -12,7 +14,8 @@ def gemm_layout(shape):
   return tm, tn, tk, aoff, boff, round_up(boff+tk*tn*4,64)
 
 def validate_gemm(meta):
-  if set(meta) != {'gemm','params','size'}: raise ValueError('invalid XDNA GEMM metadata')
+  if set(meta) != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
+  if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
   if not isinstance(g,dict) or set(g) not in ({'shape','roles','strides','bases'}, {'shape','roles','strides','bases','k_axes'}):
     raise ValueError('invalid GEMM plan')
@@ -39,6 +42,11 @@ def validate_gemm(meta):
       raise ValueError('GEMM access outside buffer')
 
 def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],g['strides'][1][0]]])
+
+def gemm_packet_count(g):
+  tm,tn,tk,*_ = gemm_layout(g['shape'])
+  axes = reduction_axes(g)
+  return ceildiv(g['shape'][0],tm)*ceildiv(g['shape'][1],tn)*prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
 
 def reduction_tiles(g, tk):
   axes = reduction_axes(g)
@@ -112,7 +120,7 @@ def match_gemm(uops:list[UOp]):
         meta = {'gemm':{'shape':[m,n,k], 'roles':[params.index(p) for p in (a,b,c)],
                         'strides':[[ass.get(mr,0),ass[red]],[bs[red],bs.get(nr,0)]], 'bases':[abase,bbase]},
                 'params':[{'buffer_size':p.max_numel()*4,'scalar':False,'write':p is c} for p in params],
-                'size':gemm_layout((m,n,k))[-1]}
+                'size':gemm_layout((m,n,k))[-1], 'batch':MAX_GEMM_BATCH}
         if len(reds) > 1: meta['gemm']['k_axes'] = [[bounds[r],ass[r],bs[r]] for r in reds]
         validate_gemm(meta)
         return meta

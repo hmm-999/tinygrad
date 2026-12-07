@@ -2,7 +2,7 @@ import copy, ctypes, unittest
 from types import SimpleNamespace
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, window_plan, validate_window, window_steps
-from tinygrad.runtime.ops_xdna import XDNAProgram, unpack_kernel
+from tinygrad.runtime.ops_xdna import XDNAProgram, strided_storage_view, unpack_kernel
 from tinygrad.uop.ops import Ops, UOp
 from test.device.xdna.test_xdna_gemm import matrix_uops
 from test.device.xdna import test_xdna
@@ -96,6 +96,53 @@ class TestXDNAWindow(unittest.TestCase):
     # The invalid input tail is zero-filled and the invalid output prefix is skipped.
     expected[2],expected[5],expected[8] = source[5],source[8],0
     self.assertEqual(list(dest),expected)
+
+  def test_window_storage_widths_and_clipped_strides(self):
+    class Packet:
+      def write(self,data): self.data = bytes(data)
+      def read(self,n): return self.data[:n]
+    for dtype in (dtypes.uint8,dtypes.float16,dtypes.float32,dtypes.uint64):
+      width = dtype.itemsize
+      for step in (1,3,64):
+        n = 2*step+3
+        for output_base,input_base in ((1-step,1),(0,0),(n-1,n-1),(n,n),(-2*step,-2*step),(n+step,0),(0,n+step)):
+          with self.subTest(dtype=dtype,step=step,bases=(output_base,input_base)):
+            # The unaligned three-byte prefix and suffix guard both buffers.
+            payload = bytes((i*29+128)%256 for i in range(n*width))
+            initial = bytes([0xa5])*(3+n*width+13)
+            source = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial[:3]+payload+initial[-13:])
+            dest = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial)
+            inp,out = Packet(),Packet()
+            meta = {'window':{'axes':[],'chunk':1},'size':192,'params':[
+              {'offset':offset,'size':4*width,'buffer_size':n*width,'scalar':False,'write':write,
+               'base':base,'itemsize':width,'step':step,'bounds':None}
+              for offset,write,base in ((64,True,output_base),(128,False,input_base))]}
+            validate_window(meta)
+            def run(buffers,timeout_ms):
+              packet = bytearray(inp.data)
+              packet[64:64+4*width] = packet[128:128+4*width]
+              out.write(packet)
+            program = SimpleNamespace(meta=meta,signature=[(None,AddrSpace.GLOBAL,dtype,(n,))]*2,
+                                      dev=SimpleNamespace(packet_in=inp,packet_out=out,raw=SimpleNamespace(run=run)))
+            XDNAProgram._window(program,(ctypes.addressof(dest)+3,ctypes.addressof(source)+3),False,None)
+            expected = bytearray(initial)
+            for lane in range(4):
+              di,si = output_base+lane*step,input_base+lane*step
+              if 0 <= di < n:
+                expected[3+di*width:3+(di+1)*width] = payload[si*width:(si+1)*width] if 0 <= si < n else bytes(width)
+            self.assertEqual(bytes(dest),expected)
+            self.assertEqual(bytes(source),initial[:3]+payload+initial[-13:])
+
+  def test_storage_view_stops_at_last_selected_element(self):
+    for itemsize in (1,2,4,8):
+      for count,step in ((1,65536),(7,64),(9,1)):
+        span = ((count-1)*step+1)*itemsize
+        data = (ctypes.c_ubyte*span)()
+        view = strided_storage_view(ctypes.addressof(data),count,itemsize,step)
+        self.assertEqual(len(view.obj),span)
+        self.assertEqual((len(view),view.nbytes),(count,count*itemsize))
+    for count,itemsize,step in ((0,4,1),(1,3,1),(1,4,0)):
+      with self.assertRaises(ValueError): strided_storage_view(0,count,itemsize,step)
 
   def test_reduction_of_small_slice(self):
     out,inp = UOp.param(0,dtypes.float32,(1,)),UOp.param(1,dtypes.float32,(17*576,))

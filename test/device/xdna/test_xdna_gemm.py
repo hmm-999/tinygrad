@@ -1,8 +1,10 @@
-import copy, ctypes, unittest
+import copy, ctypes, struct, unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.runtime.ops_xdna import pack_rectangle, unpack_kernel
+from tinygrad.runtime.ops_xdna import XDNAProgram, pack_rectangle, strided_storage_view, unpack_kernel
 from tinygrad.renderer.xdna import affine_tiles
-from tinygrad.renderer.xdna_gemm import gemm_layout, match_gemm, reduction_tiles
+from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_packet_count, match_gemm, reduction_tiles
 from tinygrad.uop.ops import Ops, UOp
 from test.device.xdna import test_xdna
 
@@ -66,6 +68,94 @@ class TestXDNAGemm(unittest.TestCase):
       bad['params'][0].update(change)
       with self.assertRaises(ValueError): unpack_kernel(test_xdna.TestXDNACompilerContract.executable(bad))
     with self.assertRaises(ValueError): unpack_kernel(test_xdna.TestXDNACompilerContract.executable({**meta,'size':meta['size']+64}))
+    for batch in (True,False,0,-1,17,1.5):
+      with self.subTest(batch=batch):
+        with self.assertRaises(ValueError): unpack_kernel(test_xdna.TestXDNACompilerContract.executable({**meta,'batch':batch}))
+    for batch in (1,16):
+      valid = {**meta,'batch':batch}
+      self.assertEqual(unpack_kernel(test_xdna.TestXDNACompilerContract.executable(valid))[0],valid)
+
+  def test_packet_count_includes_split_reduction_tails(self):
+    self.assertEqual(gemm_packet_count(match_gemm(matrix_uops(5,67,129))['gemm']),18)
+    # Five 27-element reduction segments each require their own packet, even
+    # though a flattened 135-element reduction would fit in three packets.
+    self.assertEqual(gemm_packet_count(match_gemm(matrix_uops(5,67,135,transpose_b=True,split_k=27))['gemm']),30)
+
+  def _check_batched_runtime(self, split_k=0):
+    import numpy as np
+    m,n,k = 5,67,135 if split_k else 129
+    base = match_gemm(matrix_uops(m,n,k,transpose_b=bool(split_k),split_k=split_k))
+    tm,tn,tk,aoff,boff,size = gemm_layout(base['gemm']['shape'])
+    depths = [27]*5 if split_k else [64,64,1]
+    expected_headers = [(rows,cols,depth,int(i == 0)) for rows in (4,1) for cols in (32,32,3) for i,depth in enumerate(depths)]
+    class Packet:
+      def __init__(self,size): self.data,self.writes = bytearray(b'\xa5'*size),0
+      def write(self,data,offset=0):
+        if not 0 <= offset <= len(self.data)-len(data): raise AssertionError('packet write outside allocation')
+        self.data[offset:offset+len(data)] = data
+        self.writes += 1
+      def read(self,size,offset=0):
+        if not 0 <= offset <= len(self.data)-size: raise AssertionError('packet read outside allocation')
+        return bytes(self.data[offset:offset+size])
+    for batch in (1,16):
+      with self.subTest(batch=batch,split_k=split_k):
+        meta = {**base,'batch':batch}
+        dev = SimpleNamespace(packet_in=Packet(size),packet_out=Packet(size),batch_in=Packet(16*size),batch_out=Packet(16*size))
+        selected = [dev.packet_in,dev.packet_out] if batch == 1 else [dev.batch_in,dev.batch_out]
+        acc = np.full((tm,tn),np.nan,dtype=np.float32)
+        headers,calls = [],[]
+        def run(buffers,timeout_ms):
+          self.assertEqual(buffers,selected)
+          self.assertEqual(timeout_ms,1234)
+          calls.append(len(headers))
+          incoming = buffers[0].read(batch*size)
+          outgoing = bytearray(batch*size)
+          for packet in range(batch):
+            at = packet*size
+            header = struct.unpack_from('<4I',incoming,at)
+            headers.append(header)
+            rows,cols,depth,reset = header
+            if header == (0,0,0,0): continue
+            self.assertTrue(0 < rows <= tm and 0 < cols <= tn and 0 < depth <= tk and reset in (0,1))
+            if reset: acc.fill(0)
+            a = np.frombuffer(incoming,dtype=np.float32,count=tm*tk,offset=at+aoff).reshape(tm,tk)
+            b = np.frombuffer(incoming,dtype=np.float32,count=tk*tn,offset=at+boff).reshape(tk,tn)
+            for depth_index in range(depth): acc[:rows,:cols] += a[:rows,depth_index,None]*b[None,depth_index,:cols]
+            result = np.frombuffer(outgoing,dtype=np.float32,count=tm*tn,offset=at).reshape(tm,tn)
+            result[:rows,:cols] = acc[:rows,:cols]
+          buffers[1].write(outgoing)
+        dev.raw = SimpleNamespace(run=run)
+        program = SimpleNamespace(meta=meta,dev=dev)
+        rng = np.random.default_rng(37)
+        for iteration in range(2):
+          # Fractional values make reordered partial sums visible; the reference
+          # reduces the full logical matrices in K order, independently of tiles.
+          a = rng.normal(size=(m,k)).astype(np.float32)
+          b = rng.normal(size=(k,n)).astype(np.float32)
+          a[-1,:] = 0
+          a[-1,[0,64,128]] = [2**24,iteration+1,-2**24]
+          b[:,-1] = 1  # Cancellation across K packets makes the reduction order observable.
+          astorage = a.reshape(m,k//split_k,split_k).transpose(1,0,2).copy() if split_k else a.copy()
+          bstorage = b.T.copy() if split_k else b.copy()
+          reference = np.zeros((m,n),dtype=np.float32)
+          for depth_index in range(k): reference += a[:,depth_index,None]*b[None,depth_index,:]
+          guarded = np.full(m*n+8,0x7fc12345,dtype=np.uint32)
+          before = len(headers)
+          elapsed = XDNAProgram._gemm(program,(guarded.ctypes.data+16,astorage.ctypes.data,bstorage.ctypes.data),True,1234)
+          self.assertGreaterEqual(elapsed,0)
+          actual_headers = headers[before:]
+          padded = ((len(expected_headers)+batch-1)//batch)*batch
+          self.assertEqual(actual_headers,expected_headers+[(0,0,0,0)]*(padded-len(expected_headers)))
+          self.assertEqual(len(calls),(iteration+1)*((len(expected_headers)+batch-1)//batch))
+          np.testing.assert_array_equal(guarded[:4],0x7fc12345)
+          np.testing.assert_array_equal(guarded[-4:],0x7fc12345)
+          np.testing.assert_array_equal(guarded[4:-4].view(np.float32).reshape(m,n),reference)
+        unused = [dev.batch_in,dev.batch_out] if batch == 1 else [dev.packet_in,dev.packet_out]
+        self.assertEqual([p.writes for p in unused],[0,0])
+
+  def test_batch_boundaries_preserve_partial_sums_and_reset(self): self._check_batched_runtime()
+
+  def test_batched_split_reduction_preserves_storage_order(self): self._check_batched_runtime(split_k=27)
 
   def test_packet_packing_preserves_bits_and_padding(self):
     # Include negative zero and NaN payloads; staging must never convert floats.
@@ -78,6 +168,47 @@ class TestXDNAGemm(unittest.TestCase):
       for r in range(3):
         for c in range(4): expected[16+4*(r*6+c):20+4*(r*6+c)] = bits[1+r*rs+c*cs].to_bytes(4,'little')
       self.assertEqual(packet,expected)
+
+  def test_rectangle_views_preserve_bits_gaps_and_bounds(self):
+    bits = (0x80000000,0x7fc00001,0x7fa12345,0x7f800000,0xff800000,1,0,0x3f800000)
+    shapes = ((1,7,37,1,11),(3,5,5,1,5),(4,3,3,1,6),(5,7,19,1,11),(5,7,1,13,11),
+              (5,7,23,3,11),(5,7,0,1,11),(5,7,1,0,11),(5,7,4,0,11),(5,7,0,0,11),
+              (5,7,0,3,11),(3,1,2,0,4),(1,1,0,0,1),(1,1,2,64,1))
+    for rows,cols,rs,cs,pitch in shapes:
+      with self.subTest(shape=(rows,cols,rs,cs,pitch)):
+        span = (rows-1)*rs+(cols-1)*cs+1
+        payload = b''.join(bits[i%len(bits)].to_bytes(4,'little') for i in range(span))
+        source_bytes = b'\xa5'*3+payload+b'\xa5'*7
+        source = (ctypes.c_ubyte*len(source_bytes)).from_buffer_copy(source_bytes)
+        address = ctypes.addressof(source)+3
+        # Both source and destination are unaligned, and the last row has no
+        # trailing pitch allocation: borrowing a full extra row would overrun it.
+        offset = 13
+        packet = bytearray(b'\x5a'*(offset+((rows-1)*pitch+cols)*4+7))
+        expected = packet.copy()
+        for r in range(rows):
+          for c in range(cols):
+            start = offset+(r*pitch+c)*4
+            expected[start:start+4] = payload[(r*rs+c*cs)*4:(r*rs+c*cs+1)*4]
+        def checked_view(addr,count,itemsize,step):
+          self.assertGreaterEqual(addr,address)
+          self.assertLessEqual(addr+((count-1)*step+1)*itemsize,address+len(payload))
+          return strided_storage_view(addr,count,itemsize,step)
+        with patch('tinygrad.runtime.ops_xdna.strided_storage_view',side_effect=checked_view):
+          pack_rectangle(packet,offset,address,rows,cols,rs,cs,pitch)
+        self.assertEqual(packet,expected)
+        self.assertEqual(bytes(source),source_bytes)
+
+  def test_rectangle_empty_and_invalid_storage(self):
+    packet = bytearray(b'\xa5'*16)
+    for rows,cols in ((0,0),(0,4),(4,0)):
+      pack_rectangle(packet,0,0,rows,cols,1,1,4)
+      self.assertEqual(packet,b'\xa5'*16)
+    for offset,rows,cols,rs,cs,pitch in ((-1,1,1,1,1,1),(0,-1,1,1,1,1),(0,1,-1,1,1,1),
+                                      (0,1,1,-1,1,1),(0,1,1,1,-1,1),(0,1,2,1,1,1),(13,1,1,1,1,1)):
+      with self.subTest(layout=(offset,rows,cols,rs,cs,pitch)):
+        with self.assertRaises(ValueError): pack_rectangle(packet,offset,0,rows,cols,rs,cs,pitch)
+        self.assertEqual(packet,b'\xa5'*16)
 
   def test_tile_memory_bound(self):
     for shape in ((1,1,1),(1,1536,576),(16,1536,576),(5,67,129),(100000,100000,100000)):

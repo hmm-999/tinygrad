@@ -156,10 +156,13 @@ arithmetic, low-precision storage conversions, random bits, attention, gradients
 assignment, context switching, and replay with changing inputs. Floating-point
 results are checked with tolerances against independent references.
 
-- Each invocation stages at most **16 KiB** of arguments per packet. Two FIFOs
+- Each tile invocation stages at most **16 KiB** of arguments per packet. Two FIFOs
   and an explicit **8 KiB stack** occupy tile data memory. Compiler stack reports
   conservatively bound generated frames, with 1 KiB reserved for support code.
   The linker also checks tile program-memory capacity.
+- GEMM submits up to **16 packets per driver command**, with separate **256 KiB**
+  input/output host BOs. The tile consumes one packet at a time, so tile SRAM use
+  does not grow. Other kernels retain their smaller BOs and cache-sync footprint.
 - Automatic loop upcasting is disabled for XDNA's scalar path because duplicating
   transcendental expressions can overflow instruction memory. Explicit kernel
   options and beam-search candidates remain subject to the compiler's limits.
@@ -218,12 +221,58 @@ JIT replay and execution after replacing a hardware context. The host only copie
 storage bytes; the tile performs every multiply and add.
 
 For the one-token 576-to-1536 projection, the weights occupy 3,538,944 bytes but
-each packet occupies 8,512 bytes. The matrix streamer takes `48*9 = 432`
-synchronous submissions. The 16-token projection takes 1,728 matrix submissions
-of 9,280 bytes. Intermediate-buffer copies add separate submissions. This removes a
-capacity limit; scalar arithmetic, repeated weight transfers, and submission
+each packet occupies 8,512 bytes. The matrix streamer sends `48*9 = 432` packets
+in **27 synchronous submissions**. The 16-token projection sends 1,728 packets
+of 9,280 bytes in **108 submissions**. Intermediate-buffer copies add separate
+submissions. Scalar arithmetic, repeated weight transfers, and submission
 overhead still limit speed. The implementation does not yet use the NPU's matrix
 instructions or other compute tiles.
+
+### Packet batching and storage copies
+
+The core's existing loop consumes distinct packets from its FIFO. The runtime
+sequence now transfers 16 consecutive packets in one DMA operation and waits for
+their outputs before the host reuses the BOs. This is still one `START_CU` command
+and one timeline completion per batch. The FIFO element size and depth remain
+unchanged. The compiler accepts at most 256 KiB per direction; batch size is part
+of the validated executable metadata and compiler cache key.
+
+Batches may cross output-tile boundaries. Each packet keeps its existing reset
+flag, and the host records which packet completes each output tile. A reduction
+may also cross a batch boundary, retaining its accumulator on the NPU. Unused
+tail packets have zero rows, columns, depth, and reset, so they leave that state
+alone. The device lock covers the whole matrix operation. Output poisoning,
+cache synchronization, error handling, and reduction order are preserved.
+
+The [MLIR-AIE DMA documentation](https://xilinx.github.io/mlir-aie/1.4.5/AIEXDialect/)
+describes contiguous transfers and causal completion: this core releases its
+consumed input before releasing the corresponding output, so waiting for the
+complete output batch also permits reuse of its input buffer and descriptors.
+
+Host packing now uses unsigned storage views for contiguous, transposed, and
+strided copies. It copies raw bits in native memoryview operations rather than
+calling Python once per element. Views stop at the final selected element;
+clipped windows and gaps remain protected. Tests include NaN payloads, signed
+zero, unaligned addresses, broadcast strides, and canaries around output buffers.
+
+On the tested Ryzen AI 5 340, a warm TinyJit replay with readback and lightweight
+runtime profiling gave the following wall times. The baseline is commit
+`86a8eb515`; both paths use the same seeded float32 inputs and scalar tile math.
+These are individual measurements, with host-load and compiler-cache effects,
+not throughput guarantees or a comparison against other hardware.
+
+| Operation | Before | After batching and bulk copies |
+| --- | ---: | ---: |
+| `[1,576] @ [576,1536]`, transposed weight storage | 0.438 s | 0.266 s |
+| `[16,576] @ [576,1536]`, transposed weight storage | 2.017 s | 1.414 s |
+| `[1,576] @ [576,49152]`, vocabulary projection | 7.290 s | 3.840 s |
+| One-query GQA, 9 query heads / 3 KV heads, 1,009 keys, width 64 | 1.911 s | 0.841 s |
+
+Maximum numerical errors against NumPy were unchanged in each case. The
+vocabulary projection's packing time fell from 1.243 s to 0.657 s. In the final
+attention measurement, kernel reconfiguration still consumed about 0.447 s of
+the 0.841 s total. The host call timing returned by a program excludes its packing
+work, so wall-time measurements are required to assess these changes.
 
 ## Transformer block validation
 
@@ -281,28 +330,35 @@ including compilation when needed, staging, and readback.
 These are full-model wall times, not compute-only measurements or FastFlowLM
 performance. Warm compiler caches and host load affect subsequent runs.
 
-With the **1,024-position float32 cache**, the 17-token prompt
+The **1,024-position float32-cache comparison** used the 17-token prompt
 `Paris is the capital of France. Berlin is the capital of Germany. Rome is the`
-completed ` capital of Italy.`. All 49,152 logits passed the tighter float32
-comparison at each step, with matching greedy tokens through JIT replay:
+and completed ` capital of Italy.` in both runs. The baseline is `86a8eb515`;
+the updated path batches GEMM packets and uses bulk storage copies. All 49,152
+logits passed the same float32 tolerance at each step, with matching CPU greedy
+tokens through JIT replay. Reported maximum logit differences were unchanged:
 
-| Phase | Generated token | NPU inference wall time | Maximum absolute logit difference |
-| --- | --- | ---: | ---: |
-| Prefill, 17 input tokens | ` capital` | 319.99 s | 0.00009155 |
-| First decode, position 17 | ` of` | 131.44 s | 0.00007915 |
-| JIT capture, position 18 | ` Italy` | 125.47 s | 0.00005746 |
-| JIT replay, position 19 | `.` | 127.49 s | 0.00005341 |
+| Phase | Token | Before | After | Maximum absolute logit difference |
+| --- | --- | ---: | ---: | ---: |
+| Prefill, 17 input tokens | ` capital` | 319.99 s | 221.78 s | 0.00009155 |
+| First decode, position 17 | ` of` | 131.44 s | 69.32 s | 0.00007915 |
+| JIT capture, position 18 | ` Italy` | 125.47 s | 69.18 s | 0.00005746 |
+| JIT replay, position 19 | `.` | 127.49 s | 68.57 s | 0.00005341 |
 
-These measurements exclude model loading and CPU-reference execution. They use a
-different prompt, cache capacity, and cache dtype from the original baseline,
-so they are not a controlled performance comparison. They validate a short
-populated sequence in a larger allocation, not a filled 1,024-token model run.
+Mean decode time fell from **128.13 s to 69.02 s**, approximately **1.86× faster**.
+These NPU inference wall times exclude model loading and CPU-reference execution
+and include staging, compilation when needed, and readback. The two columns use
+the same checkpoint, prompt, context capacity, and cache dtype; they are single
+runs rather than a statistical benchmark. Host load and compiler caches affect
+timings. Comparisons with the earlier 16-position half-cache run also change
+configuration. This validates a short populated sequence in a larger allocation,
+not a filled 1,024-token model run.
 
-At the current tile sizes, one-token decode requires 1,728 matrix submissions per
-transformer layer and 13,824 for the vocabulary head: **65,664 synchronous matrix
-submissions per token**, before copies and other operations. This explains why
-supporting the model's shapes is only the first step. Larger matrix tiles, vector
-instructions, and pipelined DMA/submission are needed to use the hardware well.
+At the current tile sizes, one-token decode still needs 1,728 matrix packets per
+transformer layer and 13,824 for the vocabulary head. Batching reduces their
+**65,664 driver submissions to 4,194 per token**: 111 per layer and 864 for the
+head. Copies and other operations add their own submissions. This count reduction
+does not imply the same throughput increase; scalar computation, packing, and
+kernel reconfiguration still take time.
 
 Float32-cache comparisons use `rtol=2e-4, atol=2e-4`; the optional float16 cache
 retains `rtol=1e-3, atol=5e-3`. Both require finite logits and identical greedy
@@ -384,9 +440,20 @@ also contains model-specific kernels and a Q4NX weight-layout converter.
 Those are useful architectural references. This tinygrad change implements
 bounded staging for the existing tensor operations; it still materializes
 attention intermediates and uses one compute tile with synchronous submission.
-Fused online attention, strided DMA, vector/matrix instructions, and batching are
-separate performance work. No FastFlowLM, XRT, or HRX library is linked into this
+GEMM packet batching and bulk host copies are implemented. Fused online attention,
+direct strided DMA, vector/matrix instructions, and work across multiple tiles
+remain separate performance work. No FastFlowLM, XRT, or HRX library is linked into this
 runtime.
+
+The pinned Peano toolchain can compile an AIE2P vector prototype using
+`mul_elem_32_accuracy_safe` from `<aie2pintrin.h>` without a host runtime library.
+That multiply decomposes FP32 operands into BF16 components; it is not a promise
+of IEEE-identical FP32 behavior. AMD documents
+[FP32 emulation](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Emulating-FP32-Multiplication-on-AIE-ML),
+[subnormal flushing](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Impact-of-Sub-Normal-Flushing-to-Zero),
+and [accumulator limitations](https://docs.amd.com/r/en-US/xapp1406-aie-ml-fp-computation/Effect-of-Hardware-Accumulator).
+The current backend keeps scalar arithmetic unchanged. Vector modes need separate
+cancellation, exponent-boundary, exceptional-value, and full-model validation.
 
 ### How embedding lookup fits
 
@@ -442,6 +509,16 @@ timeout does not establish correctness. Use the existing
 
 The existing raw driver layer can support that work; the largest remaining part
 is compiler scheduling and memory movement.
+
+Read-only review of the [Linux v7.3 context implementation](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_ctx.c)
+suggests a small cache of idle contexts on one fd can share ordinary argument BOs
+and the client heap. Each entry would still own its command/instruction/PDI BOs
+and completion timeline. The [PDI configuration path](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_message.c)
+re-resolves saved GEM handles during recovery, so PDI storage must outlive its
+context. Retained contexts also consume partition resources and QoS votes. A
+two-entry experiment should first validate alternating PDIs, placement, eviction,
+failure cleanup, and independent timelines. This has not been implemented or
+tested on hardware; the current runtime still retains only one active context.
 
 ## Primary references
 

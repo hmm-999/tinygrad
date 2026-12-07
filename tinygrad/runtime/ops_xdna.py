@@ -1,11 +1,12 @@
 from __future__ import annotations
 import ctypes, json, os, pathlib, struct, time
+from typing import Literal
 from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import prod, unwrap
+from tinygrad.helpers import ceildiv, prod, unwrap
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
-from tinygrad.renderer.xdna_gemm import gemm_layout, reduction_tiles, validate_gemm
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_window import validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
@@ -111,18 +112,17 @@ class XDNAProgram(Program['XDNADevice']):
           lo = max(0,(-base+step-1)//step)
           hi = min(p['size']//itemsize,(p['buffer_size']//itemsize-base+step-1)//step)
           if hi <= lo: continue
-          for start,end in ([(lo,hi)] if step == 1 else ((i,i+1) for i in range(lo,hi))):
-            offset,size = p['offset']+start*itemsize,(end-start)*itemsize
-            address = arg+(base+start*step)*itemsize
-            packet[offset:offset+size] = ctypes.string_at(address,size)
-            if p['write']: transfers.append((address,offset,size))
+          offset,size = p['offset']+lo*itemsize,(hi-lo)*itemsize
+          source = strided_storage_view(arg+(base+lo*step)*itemsize,hi-lo,itemsize,step)
+          memoryview(packet)[offset:offset+size].cast(STORAGE_FORMATS[itemsize])[:] = source
+          if p['write']: transfers.append((source,offset,size))
       self.dev.packet_in.write(packet)
       self.dev.packet_out.write(b'\xa5'*len(packet))
       start = time.perf_counter()
       self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
       elapsed += time.perf_counter()-start
       result = self.dev.packet_out.read(len(packet))
-      for address,offset,size in transfers: ctypes.memmove(address,result[offset:offset+size],size)
+      for dest,offset,size in transfers: dest[:] = memoryview(result)[offset:offset+size].cast(STORAGE_FORMATS[dest.itemsize])
     return elapsed if wait else None
 
   def _gather(self, args, wait, timeout):
@@ -163,36 +163,71 @@ class XDNAProgram(Program['XDNADevice']):
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
     abase,bbase = g['bases']
-    elapsed = 0.0
+    batch = self.meta['batch']
+    inp,out = (self.dev.packet_in,self.dev.packet_out) if batch == 1 else (self.dev.batch_in,self.dev.batch_out)
+    axes = reduction_axes(g)
+    k_packets = prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
+    elapsed,used = 0.0,0
+    packet = bytearray(size*batch)
+    finished:list[tuple[int,int,int,int,int]] = []
+    def dispatch():
+      inp.write(packet)
+      out.write(b'\xa5'*len(packet))
+      start = time.perf_counter()
+      self.dev.raw.run([inp,out],timeout_ms=10000 if timeout is None else timeout)
+      duration = time.perf_counter()-start
+      result = out.read(used*size)
+      for slot,row,col,rows,cols in finished:
+        for r in range(rows):
+          begin = slot*size+r*tn*4
+          ctypes.memmove(c+4*((row+r)*n+col),result[begin:begin+cols*4],cols*4)
+      return duration
     for row in range(0,m,tm):
       for col in range(0,n,tn):
         rows,cols = min(tm,m-row),min(tn,n-col)
-        for ashift,bshift,depth,reset in reduction_tiles(g,tk):
-          packet = bytearray(size)
-          struct.pack_into('<4I',packet,0,rows,cols,depth,int(reset))
-          pack_rectangle(packet,aoff,a+4*(abase+row*am+ashift),rows,depth,am,ak,tk)
-          pack_rectangle(packet,boff,b+4*(bbase+bshift+col*bn),depth,cols,bk,bn,tn)
-          self.dev.packet_in.write(packet)
-          self.dev.packet_out.write(b'\xa5'*size)
-          start = time.perf_counter()
-          self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
-          elapsed += time.perf_counter()-start
-        result = self.dev.packet_out.read(tm*tn*4)
-        for r in range(rows): ctypes.memmove(c+4*((row+r)*n+col),result[r*tn*4:(r*tn+cols)*4],cols*4)
+        for ki,(ashift,bshift,depth,reset) in enumerate(reduction_tiles(g,tk)):
+          base = used*size
+          struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
+          pack_rectangle(packet,base+aoff,a+4*(abase+row*am+ashift),rows,depth,am,ak,tk)
+          pack_rectangle(packet,base+boff,b+4*(bbase+bshift+col*bn),depth,cols,bk,bn,tn)
+          if ki+1 == k_packets: finished.append((used,row,col,rows,cols))
+          used += 1
+          if used == batch:
+            elapsed += dispatch()
+            packet,used,finished = bytearray(size*batch),0,[]
+    # Unused packets have zero headers: no multiply, accumulator reset, or result.
+    if used: elapsed += dispatch()
     return elapsed if wait else None
+
+STORAGE_FORMATS:dict[int,Literal['B','H','I','Q']] = {1:'B',2:'H',4:'I',8:'Q'}
+
+def strided_storage_view(address:int, count:int, itemsize:int, step:int) -> memoryview:
+  """Borrow the proven valid span, using unsigned storage so copies preserve every bit."""
+  if count < 1 or step < 1 or itemsize not in (1,2,4,8): raise ValueError('invalid strided XDNA storage view')
+  # Stop at the final selected element, without including the gap after it.
+  span = ((count-1)*step+1)*itemsize
+  return memoryview((ctypes.c_ubyte*span).from_address(address)).cast('B').cast(STORAGE_FORMATS[itemsize])[::step]
 
 def pack_rectangle(packet:bytearray, offset:int, address:int, rows:int, cols:int, row_stride:int, col_stride:int, pitch:int):
   """Copy float32 storage as bits; all multiply/add/reduction work stays on the NPU."""
+  if min(rows,cols,row_stride,col_stride,offset) < 0 or pitch < cols: raise ValueError('invalid XDNA rectangle layout')
+  if not rows or not cols: return
+  dest_size = ((rows-1)*pitch+cols)*4
+  if offset+dest_size > len(packet): raise ValueError('XDNA rectangle outside packet')
+  if col_stride == 1 and (rows == 1 or row_stride == cols == pitch):
+    packet[offset:offset+rows*cols*4] = ctypes.string_at(address,rows*cols*4)
+    return
+  source = strided_storage_view(address,(rows-1)*row_stride+(cols-1)*col_stride+1,4,1)
+  dest = memoryview(packet)[offset:offset+dest_size].cast('I')
   if col_stride == 1:
-    for r in range(rows): packet[offset+r*pitch*4:offset+(r*pitch+cols)*4] = ctypes.string_at(address+r*row_stride*4,cols*4)
+    for r in range(rows): dest[r*pitch:r*pitch+cols] = source[r*row_stride:r*row_stride+cols]
   elif row_stride == 1:
-    dest = memoryview(packet)[offset:offset+rows*pitch*4].cast('I')
-    for c in range(cols): dest[c:rows*pitch:pitch] = memoryview(ctypes.string_at(address+c*col_stride*4,rows*4)).cast('I')
+    for c in range(cols): dest[c::pitch] = source[c*col_stride:c*col_stride+rows]
+  elif col_stride == 0:
+    for r in range(rows): dest[r*pitch:r*pitch+cols] = memoryview(source[r*row_stride:r*row_stride+1].tobytes()*cols).cast('I')
   else:
     for r in range(rows):
-      for c in range(cols):
-        start = offset+(r*pitch+c)*4
-        packet[start:start+4] = ctypes.string_at(address+4*(r*row_stride+c*col_stride),4)
+      dest[r*pitch:r*pitch+cols] = source[r*row_stride:r*row_stride+(cols-1)*col_stride+1:col_stride]
 
 class XDNAAllocator(HostAllocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
@@ -228,6 +263,8 @@ class XDNADevice(Compiled):
       if self.raw.metadata.cols != 8 or self.raw.metadata.core.row_count != 4:
         raise RuntimeError("this XDNA backend currently targets the 8-column XDNA2 array")
       self.packet_in, self.packet_out = self.raw.alloc(MAX_PACKET_BYTES), self.raw.alloc(MAX_PACKET_BYTES)
+      # Keep normal kernels' cache-sync footprint small; only GEMM uses this pair.
+      self.batch_in, self.batch_out = self.raw.alloc(MAX_PACKET_BYTES*MAX_GEMM_BATCH), self.raw.alloc(MAX_PACKET_BYTES*MAX_GEMM_BATCH)
       super().__init__(device, XDNAAllocator(self), XDNAProgram, arch='aie2p')
     except BaseException:
       self.raw.close()

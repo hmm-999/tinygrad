@@ -4,7 +4,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target, round_up
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer
-from tinygrad.renderer.xdna_gemm import match_gemm, render_gemm
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, match_gemm, render_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
 from tinygrad.renderer.xdna_window import window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
@@ -98,9 +98,11 @@ def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, in
     else: hi = mid-1
   return r, trips, lo, windows
 
-def tile_program(size:int) -> str:
+def tile_program(size:int, batch:int=1) -> str:
   if not 0 < size <= MAX_PACKET_BYTES or size % 64: raise ValueError("invalid XDNA packet size")
+  if type(batch) is not int or not 1 <= batch <= MAX_GEMM_BATCH: raise ValueError("invalid XDNA packet batch")
   ty = f'memref<{size}xi8>'
+  batch_ty = f'memref<{size*batch}xi8>'
   return f'''module {{
   aie.device(npu2_1col) {{
     %shim = aie.tile(0, 0)
@@ -121,14 +123,14 @@ def tile_program(size:int) -> str:
       }}
       aie.end
     }} {{stack_size = 8192 : i32}}
-    aie.runtime_sequence(%in : {ty}, %out : {ty}) {{
+    aie.runtime_sequence(%in : {batch_ty}, %out : {batch_ty}) {{
       %c0 = arith.constant 0 : i64
       %c1 = arith.constant 1 : i64
-      %size = arith.constant {size} : i64
+      %size = arith.constant {size*batch} : i64
       aiex.npu.dma_memcpy_nd(%out[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%size][%c0,%c0,%c0,%c1])
-        {{metadata = @output, id = 1 : i64}} : {ty}
+        {{metadata = @output, id = 1 : i64}} : {batch_ty}
       aiex.npu.dma_memcpy_nd(%in[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%size][%c0,%c0,%c0,%c1])
-        {{metadata = @input, id = 0 : i64, issue_token = true}} : {ty}
+        {{metadata = @input, id = 0 : i64, issue_token = true}} : {batch_ty}
       aiex.npu.dma_wait {{symbol = @output}}
     }}
   }}
@@ -146,7 +148,7 @@ class XDNACompiler(Compiler):
     with tempfile.TemporaryDirectory(prefix='tinygrad-xdna-') as tmp:
       root = pathlib.Path(tmp)
       (root/'kernel.c').write_text(spec['source'])
-      (root/'design.mlir').write_text(tile_program(spec['size']))
+      (root/'design.mlir').write_text(tile_program(spec['size'],spec.get('batch',1)))
       commands = [
         [self.peano+'/bin/clang', '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin', '-fno-math-errno',
          '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', 'kernel.c', '-o', 'kernel.o'],

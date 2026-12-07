@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from tinygrad.dtype import dtypes, AddrSpace
 from tinygrad.renderer.xdna import affine_stride, affine_tiles, tile_program
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH
 from tinygrad.runtime.ops_xdna import unpack_kernel
 from tinygrad.runtime.support import xdna as x
 from tinygrad.uop.ops import UOp, Ops
@@ -179,6 +180,8 @@ class TestXDNACompilerContract(unittest.TestCase):
     for size in (0,63,16448):
       with self.assertRaises(ValueError): tile_program(size)
     self.assertIn('stack_size = 8192', tile_program(64))
+    for batch in (0,17,True):
+      with self.assertRaises(ValueError): tile_program(64,batch)
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
@@ -258,7 +261,8 @@ class TestXDNAHardware(unittest.TestCase):
           return ret
         with patch.object(XDNAProgram,'_gemm',counted_gemm):
           actual = (ta@tb).numpy()
-        self.assertEqual(submissions,[((m+3)//4)*((n+31)//32)*((k+63)//64)])
+        packets = ((m+3)//4)*((n+31)//32)*((k+63)//64)
+        self.assertEqual(submissions,[(packets+MAX_GEMM_BATCH-1)//MAX_GEMM_BATCH])
         np.testing.assert_allclose(actual,a@b,rtol=3e-4,atol=2e-4)
     @TinyJit
     def mm(a,b): return (a@b).realize()

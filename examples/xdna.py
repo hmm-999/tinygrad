@@ -46,7 +46,7 @@ def matmul():
   import time
   import numpy as np
   from tinygrad import Tensor, TinyJit
-  from tinygrad.renderer.xdna_gemm import gemm_layout
+  from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_layout
   rng = np.random.default_rng(42)
   # SmolLM2-135M's feed-forward projection, for one token and a 16-token prompt.
   for m,k,n in ((1,576,1536),(16,576,1536),(5,129,67)):
@@ -61,9 +61,10 @@ def matmul():
     reference = a@b
     np.testing.assert_allclose(actual,reference,rtol=3e-4,atol=2e-4)
     tm,tn,tk,_,_,size = gemm_layout((m,n,k))
-    submissions = ((m+tm-1)//tm)*((n+tn-1)//tn)*((k+tk-1)//tk)
+    packets = ((m+tm-1)//tm)*((n+tn-1)//tn)*((k+tk-1)//tk)
+    submissions = (packets+MAX_GEMM_BATCH-1)//MAX_GEMM_BATCH
     print(f'[{m},{k}] @ [{k},{n}]: PASS, {elapsed:.3f}s replay incl. staging/readback, '
-          f'{submissions} matrix submissions, {size} byte packets, max error {np.max(np.abs(actual-reference)):.3g}',flush=True)
+          f'{submissions} matrix submissions, {packets} packets of {size} bytes, max error {np.max(np.abs(actual-reference)):.3g}',flush=True)
 
 def transformer(max_context=16, prefill=4, kv_dtype='float16'):
   """Check the existing transformer implementation, using identical random CPU/NPU weights."""
