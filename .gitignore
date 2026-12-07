@@ -71,3 +71,4 @@ graphlib/
 uv.lock
 pi_session_window0.jsonl
 tinygrad/llm/kernels/
+.direnv
