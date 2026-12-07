@@ -346,6 +346,45 @@ Activations and, by default, KV storage are float32. The example initializes the
 same cache dtype on both devices; the shared Transformer keeps its usual float16
 default. `--kv-dtype float16` selects the smaller cache explicitly.
 
+`--linear-dtype bfloat16` is an experimental, explicit precision mode for the
+seven ordinary dense projections per block and the output head (211 in SmolLM2).
+It rounds projection weights once on the CPU and uploads the same BF16 bytes to
+the selected device. Each projection rounds its input to BF16, then widens both
+operands before FP32 multiplication and accumulation. Bias, embedding, normalization,
+attention, and projection output stay FP32; KV storage remains independently
+selected. The CPU reference uses exactly the same policy. The output head receives
+a separate narrowed tensor so tied embeddings retain FP32 storage. Unsupported
+selected modules, grouped/quantized/scaled projections, and sharded weights are
+rejected before replacing any module. This helper is local to the example.
+
+Use `--device 'KFD+AMD:LLVM'` for the existing AMD GPU backend. The full target
+selects its interface and renderer; no backend or driver modification is performed.
+`--verify` retains the same full-logit tolerances in both precision modes. A matching
+greedy token alone does not pass. Small FP32 differences before BF16 activation
+rounding can cross a rounding boundary, so BF16 full-model agreement requires its
+own validation; successful isolated BF16 GEMMs do not establish it.
+
+On the 17-token comparison prompt below, explicit BF16 prefill currently fails
+the unchanged `rtol=2e-4, atol=2e-4` full-logit check on **both** devices. Maximum
+absolute differences from the same-precision CPU reference were 0.143043 on XDNA
+and 0.129868 on `KFD+AMD:LLVM` (`gfx1152`). Both selected the same first greedy
+token as CPU. The NPU profile observed 211 BF16 GEMM calls, confirming that all
+selected projections reached the typed path. Each run stopped on failed prefill;
+neither provides a validated BF16 decode-throughput result. FP32 remains the
+default. These failures are retained in the comparison, without relaxed tolerances
+or GPU backend changes.
+
+An untimed projection-boundary diagnostic found the first differing rounded
+activation at block 0's attention output projection: one of 9,792 BF16 words on
+GPU and two on NPU differed from CPU. Pre-round maximum FP32 differences were
+2.24e-7 and 2.09e-7 respectively. Both devices' narrowing matched independent
+ties-to-even rounding. Replaying each projection with its exact captured target
+input/weight bits passed against both NumPy and tinygrad CPU at the unchanged
+tolerance. This is evidence of earlier arithmetic differences reaching BF16
+rounding, rather than a conversion error at that boundary. The diagnostic inserts
+materialization boundaries and changes fusion; it does not establish the cause
+of every later logit difference or validate the original timed graph.
+
 The default prompt is `The capital of France is`. The original **16-position,
 float16-cache baseline** completed ` Paris. Paris is`, with matching CPU and NPU
 greedy tokens at every step. This covered prefill, decode, JIT capture, and replay.
@@ -575,12 +614,69 @@ staging, synchronization, and output readback are inside it.
 
 ```sh
 nix develop
-python -m examples.xdna_bench --repeats 5 --output /tmp/xdna-bench.json
+python -m examples.xdna_bench --device XDNA --repeats 5 --output /tmp/xdna-bench.json
+python -m examples.xdna_bench --device 'KFD+AMD:LLVM' --repeats 5 --output /tmp/gpu-bench.json
 python -m examples.xdna_llm --model /tmp/smollm2-135m-instruct \
   --verify --tokens 4 --max-context 1024 --kv-dtype float32 \
   --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the' \
   --profile /tmp/xdna-profile.json
 ```
+
+Repeat both matrix commands with `--input-dtype bfloat16` for matched BF16
+inputs and FP32 products/accumulators. CPU references independently round the
+inputs first. The report records the requested target, resolved renderer/interface,
+precision, per-shape validation and failures. A failed case remains failed rather
+than contributing a successful speedup. Device synchronization failure skips the
+remaining cases. Warmups finish before replay timing begins.
+
+For full-model comparisons, repeat the model command with `--device 'KFD+AMD:LLVM'`
+and a separate profile path. Use eight generated tokens for five decode replays,
+keeping model, prompt, cache capacity and both precision options equal. GPU
+profiles report whole-phase wall time and validation; their empty XDNA categories
+do not represent GPU kernel time. Device initialization/model upload and CPU
+reference execution are outside inference timing. Prefill includes any required
+compilation and is not a warmed prefill benchmark.
+
+The local Radeon 840M (`gfx1152`, four compute units) ran through the existing
+KFD/LLVM backend. With the pinned SmolLM2 checkpoint, the 17-token prompt above,
+FP32 projections and KV cache, capacity 1,024, and eight generated tokens, both
+devices completed ` capital of Italy. Paris is the capital`. All eight full-logit
+and greedy-token checks passed at `rtol=2e-4, atol=2e-4`; each run's largest
+absolute logit difference was 0.000103.
+
+| Existing backend | Prefill wall time | Five warm decode replays, median (range) |
+| --- | ---: | ---: |
+| AMD GPU, KFD + LLVM | 2.538 s | 0.014317 s (0.013715–0.014820 s) |
+| Raw XDNA, FP32 | 175.302 s | 21.223544 s (20.842416–21.312043 s) |
+
+These are one profiled model run per device, with five successive decode positions,
+not five independent model runs. Replay medians correspond to about 69.85 and
+0.0471 tokens/s on this short workload. Timings include host execution, staging,
+synchronization, readback, and profiler overhead. The current XDNA implementation
+uses one compute tile and thousands of submissions per token; this compares
+existing backends, not peak silicon capabilities or FastFlowLM. GPU backend and
+driver code were left unchanged. The BF16 full-model failures described above
+remain failed results and are excluded from validated throughput comparisons.
+
+The matching matrix runs used seed 42, three synchronized warmups and five timed
+replays per case. All 24 device/precision/shape cases passed every NumPy check at
+`rtol=3e-4, atol=2e-4` and the changed-input replay. Median wall times below are
+milliseconds, including synchronization and output readback, not device-only
+kernel latency. `Bᵀ` means the same logical right operand uses transposed storage.
+
+| M × K × N | B storage | NPU FP32 | GPU FP32 | NPU BF16 | GPU BF16 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 × 576 × 1,536 | ordinary | 111.972 | 2.107 | 50.595 | 2.138 |
+| 1 × 576 × 1,536 | Bᵀ | 115.863 | 1.989 | 42.563 | 2.068 |
+| 16 × 576 × 1,536 | Bᵀ | 1,265.378 | 1.999 | 217.000 | 2.053 |
+| 1 × 576 × 49,152 | Bᵀ | 3,635.415 | 2.022 | 1,649.694 | 4.894 |
+| 5 × 129 × 67 | Bᵀ | 7.152 | 1.980 | 2.910 | 2.005 |
+| 5 × 2 × 2,000 | ordinary | 9.827 | 2.001 | 6.465 | 1.982 |
+
+FP32 and BF16 rows have different rounded values; the two devices within each
+precision use identical input storage. These isolated BF16 passes are compatible
+with failed full-model comparisons: a matrix test supplies identical rounded
+inputs, while each model independently computes the activations it rounds.
 
 The optional [profiler](../../examples/xdna_profile.py) records each inference phase
 by GEMM, gather, windowed, and generic programs. `raw_run_s` includes synchronization,
@@ -682,9 +778,10 @@ c = a.float().matmul(b.float(), dtype=dtypes.float32).realize()
 Keep the widening casts fused with the product; explicitly realizing them first
 creates FP32 input buffers. A BF16 product widened only after multiplication is
 a different graph and does not match this specialization. Mixed input types and
-BF16 output/accumulation also use the generic path. The existing pretrained LLM
-example still widens weights and uses FP32 activations; these kernel benchmarks
-do not measure a BF16 full-model mode.
+BF16 output/accumulation also use the generic path. The pretrained LLM example
+keeps FP32 as its default and selects BF16 projections only with the explicit
+`--linear-dtype bfloat16` option described above. These isolated kernel benchmarks
+do not measure full-model speed or accuracy.
 
 The renderer preserves BF16 storage types through dtype lowering, representing
 them as unsigned 16-bit words in generated C. Generic arithmetic widens to FP32

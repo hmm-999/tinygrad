@@ -4,6 +4,10 @@ raw_run_s includes buffer synchronization, submission, and waiting; it is not
 device-only kernel time. other_program_s includes packing, copies, checks, and
 Python control flow. other_inference_s includes graph preparation, compilation,
 and work outside XDNAProgram. All measurements include profiler overhead.
+gemm_input_dtypes counts observed GEMM invocations by compiled input dtype,
+including failed invocations, on the phase's owner thread.
+Other devices retain whole-phase timing/validation only; the XDNA categories
+remain empty and do not describe GPU kernel or dispatch time.
 """
 import json, pathlib, threading, time
 from contextlib import contextmanager
@@ -42,6 +46,7 @@ class XDNAProfile:
     if self.active: raise RuntimeError('XDNA profiling phases cannot overlap')
     self.active = True
     owner,current = threading.get_ident(),None
+    gemm_input_dtypes:dict[str,int] = {}
     phase = {'name':name, **metadata, 'status':'ok', 'validation':{'status':'not_checked'}, 'categories':{
       category:{'calls':0,'failures':0,'wall_s':0.0,'raw_load_calls':0,'raw_load_s':0.0,'raw_run_calls':0,'raw_run_s':0.0}
       for category in CATEGORIES}}
@@ -52,6 +57,7 @@ class XDNAProfile:
       nonlocal current
       if threading.get_ident() != owner: return program_call(program,*args,**kwargs)
       category = next((kind for kind in CATEGORIES[:-1] if kind in program.meta),'generic')
+      input_dtype = program.meta['gemm'].get('input_dtype','float32') if category == 'gemm' else None
       previous,current = current,phase['categories'][category]
       start = time.perf_counter()
       try: return program_call(program,*args,**kwargs)
@@ -61,6 +67,7 @@ class XDNAProfile:
       finally:
         current['wall_s'] += time.perf_counter()-start
         current['calls'] += 1
+        if input_dtype is not None: gemm_input_dtypes[input_dtype] = gemm_input_dtypes.get(input_dtype,0)+1
         current = previous
 
     def raw_call(original, prefix):
@@ -89,6 +96,7 @@ class XDNAProfile:
       self.active = False
       # Keep the measurements from a failed invocation, after restoring every hook.
       if 'wall_s' in phase:
+        if gemm_input_dtypes: phase['gemm_input_dtypes'] = gemm_input_dtypes
         for category in phase['categories'].values():
           category['other_program_s'] = category['wall_s']-category['raw_load_s']-category['raw_run_s']
         phase['program_wall_s'] = sum(category['wall_s'] for category in phase['categories'].values())
@@ -96,7 +104,8 @@ class XDNAProfile:
         self.report['phases'].append(phase)
         try:
           self.path.write_text(json.dumps(self.report,indent=2)+'\n')
-          print(f"XDNA profile {name}: {phase['wall_s']:.3f}s total, {phase['other_inference_s']:.3f}s outside programs",flush=True)
+          device = self.report['metadata'].get('device','XDNA')
+          print(f"{device} profile {name}: {phase['wall_s']:.3f}s total, {phase['other_inference_s']:.3f}s outside XDNA programs",flush=True)
           for name,category in phase['categories'].items():
             if not category['calls']: continue
             print(f"  {name}: {category['calls']} calls, {category['wall_s']:.3f}s wall, "

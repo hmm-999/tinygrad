@@ -1,10 +1,10 @@
-"""Pretrained SmolLM2 completion on XDNA, with optional full-logit CPU verification."""
+"""Pretrained SmolLM2 completion and device comparison, with optional full-logit CPU verification."""
 import argparse, pathlib, time
 from contextlib import nullcontext
 import numpy as np
 from tinygrad import Tensor, TinyJit, UOp, Context, dtypes
-from tinygrad.helpers import fetch
-from tinygrad.llm.model import Transformer
+from tinygrad.helpers import fetch, Target
+from tinygrad.llm.model import Linear, Transformer, TransformerBlock
 from tinygrad.llm.tokenizer import SimpleTokenizer
 from tinygrad.nn.state import get_state_dict
 
@@ -23,9 +23,50 @@ def checkpoint() -> pathlib.Path:
                  subdir=f'smollm2-135m-{REVISION}',sha256=digest)
   return path.parent
 
-def load_models(path:pathlib.Path, max_context:int):
-  # Widen checkpoint storage once on the CPU. Inference uses float32 weights and
-  # activations. Cache precision is selected separately below. Preserve tied storage.
+class BF16Linear:
+  """Explicit BF16 storage/activation rounding, followed by FP32 multiplication and accumulation."""
+  def __init__(self, weight:Tensor, bias:Tensor|None=None):
+    if weight.dtype != dtypes.bfloat16 or (bias is not None and bias.dtype != dtypes.float32):
+      raise ValueError('BF16Linear requires BF16 weights and FP32 bias')
+    self.weight,self.bias = weight,bias
+
+  def __call__(self, x:Tensor) -> Tensor:
+    out = x.cast(dtypes.bfloat16).contiguous().float().matmul(self.weight.float().T,dtype=dtypes.float32)
+    return out if self.bias is None else out+self.bias
+
+def configure_bf16_linears(model:Transformer) -> int:
+  # This example supports the ordinary dense Llama/SmolLM2 projections. Preflight
+  # every layer before changing any module; quantized/grouped variants need their own precision policy.
+  selected = []
+  for block in model.blk:
+    if type(block) is not TransformerBlock: raise ValueError('BF16 mode requires dense TransformerBlock layers')
+    selected.extend((block,name) for name in ('attn_q','attn_k','attn_v','attn_output','ffn_gate','ffn_up','ffn_down'))
+  selected.append((model,'output'))
+  for parent,name in selected:
+    layer = getattr(parent,name,None)
+    if type(layer) is not Linear or layer.groups != 1 or any(getattr(layer,flag) is not None for flag in
+        ('ggml_type','packed','shard_axis','scale','weight_scale_inv')):
+      raise ValueError(f'BF16 mode requires an ordinary, unscaled dense Linear: {name}')
+    if isinstance(layer.weight.device,tuple) or layer.weight.dtype not in (dtypes.float32,dtypes.bfloat16) or \
+        (layer.bias is not None and layer.bias.dtype != dtypes.float32):
+      raise ValueError(f'BF16 mode requires unsharded FP32/BF16 weights and FP32 bias: {name}')
+  converted:dict[UOp,Tensor] = {}
+  replacements = []
+  for parent,name in selected:
+    layer = getattr(parent,name)
+    key = layer.weight.uop
+    if key not in converted: converted[key] = layer.weight.cast(dtypes.bfloat16).contiguous().realize()
+    replacements.append((parent,name,BF16Linear(converted[key],layer.bias)))
+  # Assign new tensors instead of mutating the tied output/embedding Tensor.
+  # Embeddings and normalization retain FP32 storage and arithmetic.
+  for parent,name,layer in replacements: setattr(parent,name,layer)
+  return len(replacements)
+
+def load_models(path:pathlib.Path, max_context:int, linear_dtype:str='float32', target:str='XDNA'):
+  if linear_dtype not in ('float32','bfloat16'): raise ValueError('unsupported linear dtype')
+  device = Target.parse(target).device
+  # Widen checkpoint storage once on the CPU, preserving tied storage. FP32 is
+  # the default; the explicit BF16 mode narrows only projection weights/inputs.
   with Context(DEV='CPU'):
     cpu,_ = Transformer.from_hf(path,max_context,realize=True)
     converted:dict[UOp,Tensor] = {}
@@ -33,14 +74,17 @@ def load_models(path:pathlib.Path, max_context:int):
       key = p.uop
       if key not in converted: converted[key] = p.float().contiguous().realize()
       p.replace(converted[key])
-  with Context(DEV='XDNA'):
-    npu = Transformer(cpu.config)
+    if linear_dtype == 'bfloat16': configure_bf16_linears(cpu)
+  with Context(DEV=target):
+    actual = Transformer(cpu.config)
     source,uploaded = get_state_dict(cpu),{}
-    for name,p in get_state_dict(npu).items():
+    for name,p in get_state_dict(actual).items():
       key = source[name].uop
-      if key not in uploaded: uploaded[key] = source[name].to('XDNA').realize()
+      if key not in uploaded: uploaded[key] = source[name].to(device).realize()
       p.replace(uploaded[key])
-  return cpu,npu
+    # Weights are already BF16 here: upload the CPU-rounded bytes only once.
+    if linear_dtype == 'bfloat16': configure_bf16_linears(actual)
+  return cpu,actual
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__)
@@ -49,50 +93,61 @@ def main():
   parser.add_argument('--tokens',type=int,default=3,help='maximum number of new tokens')
   parser.add_argument('--max-context',type=int,default=1024,help='cache capacity; this example currently validates up to 1024 positions')
   parser.add_argument('--kv-dtype',choices=('float32','float16'),default='float32',help='cache storage; float32 avoids half-cache rounding drift')
+  parser.add_argument('--linear-dtype',choices=('float32','bfloat16'),default='float32',
+                      help='projection weights/inputs; experimental BF16 rounds activations and retains FP32 accumulation/output')
+  parser.add_argument('--device',default='XDNA',help="tinygrad target, e.g. XDNA or KFD+AMD:LLVM; uses the existing backend unchanged")
   parser.add_argument('--verify',action='store_true',help='compare every full logit vector and greedy token against CPU')
   parser.add_argument('--profile',nargs='?',type=pathlib.Path,const=pathlib.Path('xdna-profile.json'),metavar='JSON',
-                      help='report per-phase XDNA host timings and save JSON (default: xdna-profile.json)')
+                      help='save per-phase host timings and validation as JSON; XDNA also includes raw-runtime breakdowns')
   args = parser.parse_args()
   if args.tokens < 1 or not 1 <= args.max_context <= 1024: parser.error('tokens must be positive and max-context must be in [1,1024]')
+  device = Target.parse(args.device).device
+  if device not in ('XDNA','AMD','CPU'): parser.error('this comparison supports XDNA, AMD, or CPU targets')
   path = args.model or checkpoint()
   tok = SimpleTokenizer.from_hf(path,preset='smollm')
   tokens = tok.encode(args.prompt)
   if not tokens or len(tokens)+args.tokens-1 > args.max_context: parser.error('prompt plus decode inputs must fit max-context')
-  print(f'Loading {REPOSITORY}: float32 inference, raw amdxdna, {args.kv_dtype} KV cache',flush=True)
-  cpu,npu = load_models(path,args.max_context)
-  max_context = npu.config.max_context
+  print(f'Loading {REPOSITORY}: {args.device}, {args.linear_dtype} projections, FP32 accumulation, {args.kv_dtype} KV cache',flush=True)
+  cpu,actual = load_models(path,args.max_context,args.linear_dtype,args.device)
+  max_context = actual.config.max_context
   if len(tokens)+args.tokens-1 > max_context: parser.error('prompt plus decode inputs exceed the checkpoint context capacity')
   # Initialize RoPE for the actual prefill length, then choose cache storage on
   # both devices. The shared Transformer implementation keeps its usual default.
-  for model,device in ((cpu,'CPU'),(npu,'XDNA')):
-    with Context(DEV=device):
-      dummy = Tensor.empty(1,len(tokens),model.config.dim,device=device)
+  for model,target in ((cpu,'CPU'),(actual,args.device)):
+    with Context(DEV=target):
+      dummy = Tensor.empty(1,len(tokens),model.config.dim,device=Target.parse(target).device)
       for block in model.blk:
         block._init_state(dummy)
         block.cache_kv = block.cache_kv.cast(getattr(dtypes,args.kv_dtype)).realize()
   @TinyJit
-  def decode(x,pos): return npu.logits(x,pos).realize()
+  def decode(x,pos): return actual.logits(x,pos).realize()
   profile = None
   if args.profile is not None:
     from examples.xdna_profile import XDNAProfile
     from tinygrad.device import Device
     from tinygrad.helpers import getenv
-    profile = XDNAProfile(args.profile,{'model':REPOSITORY,'revision':REVISION,'model_path':str(path),
+    with Context(DEV=args.device):
+      dev = Device[device]
+      hardware = {'device':device,'target':args.device,'arch':getattr(dev,'arch',None),
+                  'renderer':type(dev.renderer).__name__,'interface':type(dev.iface).__name__ if hasattr(dev,'iface') else None}
+      if device == 'XDNA': hardware.update(context_cache=dev.raw.context_cache,requested_gemm_mode=getenv('XDNA_GEMM_MODE','scalar'))
+    profile = XDNAProfile(args.profile,{'model':REPOSITORY,'revision':REVISION,'model_path':str(path), **hardware,
                                       'max_context':max_context,'kv_dtype':args.kv_dtype,'prompt_tokens':len(tokens),
+                                      'prompt':args.prompt,'linear_dtype':args.linear_dtype,'accumulation_dtype':'float32',
                                       'requested_tokens':args.tokens,'verify':args.verify,
-                                      'context_cache':Device['XDNA'].raw.context_cache,
-                                      'requested_gemm_mode':getenv('XDNA_GEMM_MODE','scalar')})
+                                      'bf16_linear_count':sum(isinstance(layer,BF16Linear) for block in actual.blk for layer in vars(block).values())+
+                                                          int(isinstance(actual.output,BF16Linear))})
   print(f'Prompt: {args.prompt!r} ({len(tokens)} tokens, context capacity {max_context})',flush=True)
   position,generated = 0,[]
   for step in range(args.tokens):
     if args.verify:
       with Context(DEV='CPU'): expected = cpu.logits(Tensor([tokens],device='CPU'),position).numpy()
-    with Context(DEV='XDNA'):
-      x = Tensor([tokens],device='XDNA').realize()
+    with Context(DEV=args.device):
+      x = Tensor([tokens],device=device).realize()
       phase = ('prefill','decode_eager','decode_capture','decode_replay')[min(step,3)]
       with profile.phase(phase,token_index=step+1,position=position,input_tokens=len(tokens)) if profile is not None else nullcontext():
         start = time.perf_counter()
-        logits = (npu.logits(x,position) if step == 0 else decode(x,UOp.variable('position',0,max_context-1).bind(position))).numpy()
+        logits = (actual.logits(x,position) if step == 0 else decode(x,UOp.variable('position',0,max_context-1).bind(position))).numpy()
         elapsed = time.perf_counter()-start
     check = ''
     # Keep CPU validation outside the timed phase, and record its outcome separately.
@@ -106,7 +161,7 @@ def main():
         if not np.isfinite(max_error): max_error = None
         token_match = token == int(expected.argmax())
         np.testing.assert_allclose(logits,expected,rtol=rtol,atol=atol,equal_nan=False)
-        if not token_match: raise AssertionError('NPU and CPU greedy tokens differ')
+        if not token_match: raise AssertionError(f'{device} and CPU greedy tokens differ')
         check = f', CPU logits/token PASS (max error {max_error:.4g})'
     except BaseException as error:
       if profile is not None:

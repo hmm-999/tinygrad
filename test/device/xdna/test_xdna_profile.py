@@ -1,4 +1,4 @@
-import contextlib, io, json, pathlib, tempfile, unittest
+import contextlib, io, json, pathlib, tempfile, threading, unittest
 from unittest.mock import patch
 from examples.xdna_profile import XDNAProfile
 from tinygrad.runtime.ops_xdna import XDNAProgram
@@ -56,6 +56,7 @@ class TestXDNAProfile(unittest.TestCase):
     self.assertEqual((phase['wall_s'],phase['program_wall_s'],phase['other_inference_s']),(45,40,5))
     self.assertEqual(phase['input_tokens'],17)
     self.assertEqual(phase['validation'],{'status':'not_checked'})
+    self.assertEqual(phase['gemm_input_dtypes'],{'float32':1})
     for category in phase['categories'].values():
       self.assertEqual(category,{'calls':1,'failures':0,'wall_s':10,'raw_load_calls':1,'raw_load_s':2,
                                  'raw_run_calls':1,'raw_run_s':3,'other_program_s':5})
@@ -88,7 +89,42 @@ class TestXDNAProfile(unittest.TestCase):
     self.assertEqual(phases[0]['categories']['gemm']['failures'],1)
     self.assertEqual(phases[0]['categories']['gemm']['raw_run_calls'],1)
     self.assertEqual(phases[0]['categories']['gemm']['raw_run_s'],2)
+    self.assertEqual(phases[0]['gemm_input_dtypes'],{'float32':1})
+    self.assertNotIn('gemm_input_dtypes',phases[1])
     self.assertEqual(phases[1]['other_inference_s'],4)
+
+  def test_gemm_input_dtypes_count_owner_calls_and_failures_per_phase(self):
+    fp32,bf16 = self.program('gemm'),self.program('gemm')
+    bf16.meta['gemm']['input_dtype'] = 'bfloat16'
+    observed = []
+    error = RuntimeError('BF16 dispatch failed')
+    def call(program,fail=False):
+      observed.append((program,threading.get_ident()))
+      if fail: raise error
+    metadata = {'requested_dtype':'user-selected','details':{'input_dtype':'unchanged'}}
+    profile = XDNAProfile(self.path,metadata)
+    with patch.object(XDNAProgram,'__call__',call), contextlib.redirect_stdout(io.StringIO()):
+      with profile.phase('prefill'):
+        fp32()
+        bf16()
+        bf16()
+        other = threading.Thread(target=bf16)
+        other.start()
+        other.join()
+        with self.assertRaises(RuntimeError): bf16(fail=True)
+        self.program('window')()
+      with profile.phase('decode'): bf16()
+    report = json.loads(self.path.read_text())
+    self.assertEqual(report['metadata'],metadata)
+    self.assertIs(profile.report['metadata'],metadata)
+    prefill,decode = report['phases']
+    self.assertEqual(prefill['gemm_input_dtypes'],{'float32':1,'bfloat16':3})
+    self.assertEqual(prefill['categories']['gemm']['calls'],4)
+    self.assertEqual(prefill['categories']['gemm']['failures'],1)
+    self.assertEqual(decode['gemm_input_dtypes'],{'bfloat16':1})
+    self.assertEqual(decode['categories']['gemm']['calls'],1)
+    self.assertEqual(len(observed),7)
+    self.assertEqual(sum(owner != threading.get_ident() for _,owner in observed),1)
 
   def test_profile_write_failure_does_not_replace_program_error(self):
     error = RuntimeError('original failure')
