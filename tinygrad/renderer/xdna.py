@@ -141,7 +141,7 @@ class XDNACompiler(Compiler):
     self.peano, self.aiecc = os.environ.get('XDNA_PEANO', ''), os.environ.get('XDNA_AIECC', '')
     if not self.peano or not self.aiecc: raise RuntimeError("XDNA compilation needs XDNA_PEANO and XDNA_AIECC; enter the Nix dev shell")
     fingerprint = hashlib.sha256((self.peano+'\0'+self.aiecc).encode()).hexdigest()[:16]
-    super().__init__(f'compile_xdna_v7_{fingerprint}')
+    super().__init__(f'compile_xdna_v8_{fingerprint}')
 
   def compile(self, src:str) -> bytes:
     spec = json.loads(src)
@@ -255,6 +255,7 @@ class XDNARenderer(ClangRenderer):
       source += f'''\nvoid tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
   for (unsigned int i=0; i<{count}; i++) tg_window[i]=((const int*)in)[i];
   for (unsigned int i=0; i<{meta['size']}; i++) out[i]=in[i];
+  if (!((const unsigned int*)in)[{count}]) return;
   {function_name}({', '.join(call_args)});
 }}\n'''
       return json.dumps({**meta,'source':source},sort_keys=True)

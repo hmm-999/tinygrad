@@ -1,4 +1,4 @@
-import copy, ctypes, unittest
+import copy, ctypes, struct, threading, unittest
 from types import SimpleNamespace
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, window_plan, validate_window, window_steps
@@ -6,6 +6,52 @@ from tinygrad.runtime.ops_xdna import XDNAProgram, strided_storage_view, unpack_
 from tinygrad.uop.ops import Ops, UOp
 from test.device.xdna.test_xdna_gemm import matrix_uops
 from test.device.xdna import test_xdna
+
+def window_param(offset,size,buffer_size,base,write=False,itemsize=4,step=1):
+  return {'offset':offset,'size':size,'buffer_size':buffer_size,'scalar':False,'write':write,
+          'base':base,'itemsize':itemsize,'step':step,'bounds':None}
+
+def fake_window_program(test,meta,execute,dtypes_=None):
+  """Exercise the real host runtime, emulating one kernel invocation per DMA slot."""
+  validate_window(meta)
+  class Packet:
+    def __init__(self,capacity): self.capacity,self.data = capacity,b''
+    def write(self,data):
+      test.assertLessEqual(len(data),self.capacity)
+      self.data = bytes(data)
+    def read(self,size):
+      test.assertLessEqual(size,len(self.data))
+      return self.data[:size]
+  calls = []
+  raw = SimpleNamespace(lock=threading.RLock(),check_open=lambda:None,load=lambda *args:None,fail_at=None)
+  dev = SimpleNamespace(raw=raw,packet_in=Packet(16384),packet_out=Packet(16384),batch_in=Packet(16*16384),batch_out=Packet(16*16384))
+  def run(buffers,timeout_ms):
+    pair = (dev.packet_in,dev.packet_out) if meta['batch'] == 1 else (dev.batch_in,dev.batch_out)
+    test.assertEqual(tuple(buffers),pair)
+    inp,out = pair
+    test.assertEqual(len(inp.data),meta['size']*meta['batch'])
+    test.assertEqual(out.data,b'\xa5'*len(inp.data))
+    result,headers = bytearray(),[]
+    axes,params = len(meta['window']['axes']),len(meta['params'])
+    for slot in range(meta['batch']):
+      packet = bytearray(inp.data[slot*meta['size']:(slot+1)*meta['size']])
+      header = struct.unpack_from('<'+'i'*(2*axes+params+1),packet)
+      test.assertIn(header[-1],(0,1))
+      if header[-1]:
+        headers.append(header)
+        execute(packet,header[:axes],header[axes:2*axes],header[2*axes:-1])
+      else: test.assertEqual(packet,bytes(meta['size']))
+      result.extend(packet)
+    calls.append((headers,timeout_ms))
+    out.write(result)
+    if len(calls) == raw.fail_at: raise RuntimeError('injected window dispatch failure')
+  raw.run = run
+  program = XDNAProgram.__new__(XDNAProgram)
+  program.meta,program.dev,program.pdi,program.instructions = meta,dev,b'pdi',b'inst'
+  if dtypes_ is None: dtypes_ = [dtypes.int32 if p['scalar'] else dtypes.uint32 for p in meta['params']]
+  program.signature = [(None,AddrSpace.ALU if p['scalar'] else AddrSpace.GLOBAL,dtype,(p['buffer_size']//dtype.itemsize,))
+                       for p,dtype in zip(meta['params'],dtypes_)]
+  return program,calls
 
 def cache_uops(capacity=1024,tokens=4):
   out,inp = UOp.param(0,dtypes.float32,(2*3*capacity*64,)),UOp.param(1,dtypes.float32,(2*3*tokens*64,))
@@ -80,12 +126,13 @@ class TestXDNAWindow(unittest.TestCase):
     inp,out = Packet(),Packet()
     source = (ctypes.c_uint32*11)(*[0x7fc00000+i for i in range(11)])
     dest = (ctypes.c_uint32*11)(*[0xa5a5a5a5]*11)
-    meta = {'window':{'axes':[],'chunk':1},'size':192,'params':[
+    meta = {'window':{'axes':[],'chunk':1},'size':192,'batch':1,'params':[
       {'offset':offset,'size':16,'buffer_size':36,'scalar':False,'write':write,'base':base,'itemsize':4,'step':3,'bounds':None}
       for offset,write,base in ((64,True,-2),(128,False,1))]}
     validate_window(meta)
     def run(buffers,timeout_ms):
       data = bytearray(inp.data)
+      self.assertEqual(struct.unpack_from('<I',data,8)[0],1)
       data[64:80] = data[128:144]
       out.write(data)
     program = SimpleNamespace(meta=meta,signature=[(None,AddrSpace.GLOBAL,dtypes.uint32,(9,))]*2,
@@ -113,13 +160,14 @@ class TestXDNAWindow(unittest.TestCase):
             source = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial[:3]+payload+initial[-13:])
             dest = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial)
             inp,out = Packet(),Packet()
-            meta = {'window':{'axes':[],'chunk':1},'size':192,'params':[
+            meta = {'window':{'axes':[],'chunk':1},'size':192,'batch':1,'params':[
               {'offset':offset,'size':4*width,'buffer_size':n*width,'scalar':False,'write':write,
                'base':base,'itemsize':width,'step':step,'bounds':None}
               for offset,write,base in ((64,True,output_base),(128,False,input_base))]}
             validate_window(meta)
             def run(buffers,timeout_ms):
               packet = bytearray(inp.data)
+              self.assertEqual(struct.unpack_from('<I',packet,8)[0],1)
               packet[64:64+4*width] = packet[128:128+4*width]
               out.write(packet)
             program = SimpleNamespace(meta=meta,signature=[(None,AddrSpace.GLOBAL,dtype,(n,))]*2,
@@ -132,6 +180,162 @@ class TestXDNAWindow(unittest.TestCase):
                 expected[3+di*width:3+(di+1)*width] = payload[si*width:(si+1)*width] if 0 <= si < n else bytes(width)
             self.assertEqual(bytes(dest),expected)
             self.assertEqual(bytes(source),initial[:3]+payload+initial[-13:])
+
+  def test_batched_windows_preserve_bits_canaries_and_zero_tails(self):
+    for count in (1,15,16,17,33):
+      for dtype in (dtypes.uint8,dtypes.float16,dtypes.float32,dtypes.uint64):
+        with self.subTest(count=count,dtype=dtype):
+          width = dtype.itemsize
+          payload = bytes((i*29+128)%256 for i in range(count*width))
+          initial = b'\xa5'*(3+len(payload)+13)
+          source = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial[:3]+payload+initial[-13:])
+          dest = (ctypes.c_ubyte*len(initial)).from_buffer_copy(initial)
+          meta = {'window':{'axes':[count],'chunk':1},'size':192,'batch':16,'params':[
+            window_param(offset,width,count*width,['axis',0],write=write,itemsize=width) for offset,write in ((64,True),(128,False))]}
+          def execute(packet,coords,ends,bases):
+            self.assertEqual((ends,bases),((coords[0]+1,),(coords[0],coords[0])))
+            packet[64:64+width] = packet[128:128+width]
+          program,calls = fake_window_program(self,meta,execute,[dtype,dtype])
+          elapsed = program(ctypes.addressof(dest)+3,ctypes.addressof(source)+3,wait=True,timeout=123)
+          self.assertGreaterEqual(elapsed,0)
+          self.assertEqual(bytes(dest),initial[:3]+payload+initial[-13:])
+          self.assertEqual(bytes(source),initial[:3]+payload+initial[-13:])
+          self.assertEqual([len(headers) for headers,_ in calls],[min(16,count-start) for start in range(0,count,16)])
+          self.assertTrue(all(timeout == 123 for _,timeout in calls))
+
+  def test_overlapping_recurrence_flushes_before_reading_next_window(self):
+    count = 19
+    storage = (ctypes.c_uint32*(count+3))(*([0xa5a5a5a5]*(count+3)))
+    storage[1] = 7
+    meta = {'window':{'axes':[count],'chunk':1},'size':128,'batch':16,'params':[
+      window_param(64,8,(count+1)*4,['axis',0],write=True)]}
+    def execute(packet,coords,ends,bases): struct.pack_into('<I',packet,68,struct.unpack_from('<I',packet,64)[0]+1)
+    program,calls = fake_window_program(self,meta,execute)
+    program(ctypes.addressof(storage)+4)
+    self.assertEqual(list(storage),[0xa5a5a5a5,*range(7,7+count+1),0xa5a5a5a5])
+    self.assertEqual([len(headers) for headers,_ in calls],[1]*count)
+
+  def test_nonadjacent_pending_overlap_flushes_before_staging(self):
+    storage = (ctypes.c_uint32*5)(0xa5a5a5a5,10,20,30,0xa5a5a5a5)
+    meta = {'window':{'axes':[5],'chunk':1},'size':128,'batch':16,'params':[
+      window_param(64,4,12,['mod',['axis',0],3],write=True)]}
+    def execute(packet,coords,ends,bases): struct.pack_into('<I',packet,64,struct.unpack_from('<I',packet,64)[0]+1)
+    program,calls = fake_window_program(self,meta,execute)
+    program(ctypes.addressof(storage)+4)
+    self.assertEqual(list(storage),[0xa5a5a5a5,12,22,31,0xa5a5a5a5])
+    self.assertEqual([len(headers) for headers,_ in calls],[3,2])
+
+  def test_overlapping_masked_stores_preserve_previous_packet_results(self):
+    storage = (ctypes.c_uint32*4)(0xa5a5a5a5,100,200,0xa5a5a5a5)
+    meta = {'window':{'axes':[3],'chunk':1},'size':128,'batch':16,'params':[window_param(64,8,8,0,write=True)]}
+    def execute(packet,coords,ends,bases): struct.pack_into('<I',packet,64+4*(coords[0]%2),10+coords[0])
+    program,calls = fake_window_program(self,meta,execute)
+    program(ctypes.addressof(storage)+4)
+    self.assertEqual(list(storage),[0xa5a5a5a5,12,11,0xa5a5a5a5])
+    self.assertEqual([len(headers) for headers,_ in calls],[1,1,1])
+
+  def test_batched_symbolic_position_is_read_on_every_invocation(self):
+    count,capacity = 19,64
+    source = (ctypes.c_uint32*count)(*[0x7fc00001+i for i in range(count)])
+    storage = (ctypes.c_uint32*(capacity+2))()
+    meta = {'window':{'axes':[count],'chunk':1},'size':256,'batch':16,'params':[
+      window_param(64,4,capacity*4,['add',['axis',0],['arg',2]],write=True),
+      window_param(128,4,count*4,['axis',0]),
+      {'offset':192,'size':4,'buffer_size':4,'scalar':True,'write':False,'base':0,'itemsize':4,'step':1,'bounds':[0,capacity-count]}]}
+    def execute(packet,coords,ends,bases):
+      self.assertEqual(bases[0],coords[0]+struct.unpack_from('<i',packet,192)[0])
+      packet[64:68] = packet[128:132]
+    program,calls = fake_window_program(self,meta,execute)
+    for pos in (0,17,capacity-count):
+      for i in range(capacity+2): storage[i] = 0xa5a5a5a5
+      program(ctypes.addressof(storage)+4,ctypes.addressof(source),pos)
+      expected = [0xa5a5a5a5]*(capacity+2)
+      expected[pos+1:pos+1+count] = source
+      self.assertEqual(list(storage),expected)
+    self.assertEqual([len(headers) for headers,_ in calls],[16,3]*3)
+
+  def test_failed_dispatch_does_not_scatter_its_outputs(self):
+    count = 19
+    source = (ctypes.c_uint32*count)(*range(count))
+    storage = (ctypes.c_uint32*(count+2))(*([0xa5a5a5a5]*(count+2)))
+    meta = {'window':{'axes':[count],'chunk':1},'size':192,'batch':16,'params':[
+      window_param(offset,4,count*4,['axis',0],write=write) for offset,write in ((64,True),(128,False))]}
+    def execute(packet,coords,ends,bases): packet[64:68] = packet[128:132]
+    program,calls = fake_window_program(self,meta,execute)
+    program.dev.raw.fail_at = 2
+    with self.assertRaisesRegex(RuntimeError,'dispatch failure'): program(ctypes.addressof(storage)+4,ctypes.addressof(source))
+    self.assertEqual(list(storage),[0xa5a5a5a5,*range(16),*([0xa5a5a5a5]*4)])
+    self.assertEqual([len(headers) for headers,_ in calls],[16,3])
+
+  def test_exact_and_sliced_writable_parameter_aliases_are_rejected(self):
+    storage = (ctypes.c_uint32*20)(*range(20))
+    meta = {'window':{'axes':[16],'chunk':1},'size':192,'batch':16,'params':[
+      window_param(offset,4,64,['axis',0],write=write) for offset,write in ((64,True),(128,False))]}
+    program,calls = fake_window_program(self,meta,lambda *args:self.fail('aliased kernel dispatched'))
+    for shift in (0,4,12):
+      with self.subTest(shift=shift), self.assertRaisesRegex(ValueError,'overlapping writable'):
+        program(ctypes.addressof(storage),ctypes.addressof(storage)+shift)
+    self.assertEqual(calls,[])
+    self.assertEqual(list(storage),list(range(20)))
+
+  def test_empty_dynamic_loop_does_not_dispatch(self):
+    storage = (ctypes.c_uint32*1)(0xa5a5a5a5)
+    meta = {'window':{'axes':[['arg',1]],'chunk':1},'size':192,'batch':16,'params':[
+      window_param(64,4,4,0,write=True),
+      {'offset':128,'size':4,'buffer_size':4,'scalar':True,'write':False,'base':0,'itemsize':4,'step':1,'bounds':[0,1]}]}
+    program,calls = fake_window_program(self,meta,lambda *args:self.fail('empty loop dispatched'))
+    self.assertEqual(program(ctypes.addressof(storage),0,wait=True),0)
+    self.assertEqual(calls,[])
+    self.assertEqual(storage[0],0xa5a5a5a5)
+
+  def test_batched_clipped_strided_windows_preserve_gaps(self):
+    count,step,n = 19,3,107
+    payload = [0x7fc00001+i for i in range(n)]
+    source = (ctypes.c_uint32*(n+2))(0xdeadbeef,*payload,0xdeadbeef)
+    storage = (ctypes.c_uint32*(n+2))(*([0xa5a5a5a5]*(n+2)))
+    # Each packet selects base and base+3. Some leading/trailing lanes lie outside
+    # the backing storage; six-element spacing leaves observable untouched gaps.
+    meta = {'window':{'axes':[count],'chunk':1},'size':192,'batch':16,'params':[
+      window_param(64,8,n*4,['sub',['mul',['axis',0],6],3],write=True,step=step),
+      window_param(128,8,n*4,['add',['mul',['axis',0],6],1],step=step)]}
+    def execute(packet,coords,ends,bases): packet[64:72] = packet[128:136]
+    program,calls = fake_window_program(self,meta,execute)
+    program(ctypes.addressof(storage)+4,ctypes.addressof(source)+4)
+    expected = [0xa5a5a5a5]*(n+2)
+    for index in range(count):
+      for lane in range(2):
+        dest,src = index*6-3+lane*step,index*6+1+lane*step
+        if 0 <= dest < n: expected[dest+1] = payload[src] if 0 <= src < n else 0
+    self.assertEqual(list(storage),expected)
+    self.assertEqual(list(source),[0xdeadbeef,*payload,0xdeadbeef])
+    self.assertEqual([len(headers) for headers,_ in calls],[16,3])
+
+  def test_readonly_parameter_aliases_can_share_a_batch(self):
+    count = 19
+    source = (ctypes.c_uint32*(count+1))(*range(count+1))
+    storage = (ctypes.c_uint32*(count+2))(*([0xa5a5a5a5]*(count+2)))
+    meta = {'window':{'axes':[count],'chunk':1},'size':256,'batch':16,'params':[
+      window_param(offset,4,count*4,['axis',0],write=offset==64) for offset in (64,128,192)]}
+    def execute(packet,coords,ends,bases):
+      a,b = (struct.unpack_from('<I',packet,offset)[0] for offset in (128,192))
+      struct.pack_into('<I',packet,64,a+b)
+    program,calls = fake_window_program(self,meta,execute)
+    for shift in (0,4):
+      program(ctypes.addressof(storage)+4,ctypes.addressof(source),ctypes.addressof(source)+shift)
+      self.assertEqual(list(storage),[0xa5a5a5a5,*[2*i+shift//4 for i in range(count)],0xa5a5a5a5])
+    self.assertEqual([len(headers) for headers,_ in calls],[16,3]*2)
+    self.assertEqual(list(source),list(range(count+1)))
+
+  def test_no_axis_window_batches_one_active_packet(self):
+    storage = (ctypes.c_uint32*3)(0xa5a5a5a5,99,0xa5a5a5a5)
+    meta = {'window':{'axes':[],'chunk':1},'size':128,'batch':16,'params':[window_param(64,4,4,0,write=True)]}
+    def execute(packet,coords,ends,bases):
+      self.assertEqual((coords,ends,bases),((),(),(0,)))
+      struct.pack_into('<I',packet,64,123)
+    program,calls = fake_window_program(self,meta,execute)
+    program(ctypes.addressof(storage)+4)
+    self.assertEqual(list(storage),[0xa5a5a5a5,123,0xa5a5a5a5])
+    self.assertEqual([len(headers) for headers,_ in calls],[1])
 
   def test_storage_view_stops_at_last_selected_element(self):
     for itemsize in (1,2,4,8):

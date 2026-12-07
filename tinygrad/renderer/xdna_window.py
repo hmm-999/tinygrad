@@ -1,8 +1,10 @@
 """Bounded staging for nested independent loops and symbolic buffer offsets."""
 import functools, itertools, math
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import round_up
+from tinygrad.helpers import ceildiv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
+
+MAX_WINDOW_BATCH = 16
 
 def normalize_index(index:UOp) -> UOp:
   """Cancel reshape divisions using RANGE bounds, including symbolic lengths."""
@@ -131,14 +133,17 @@ def expression_bounds(expr, args, axes, depth=0):
   return bounds
 
 def validate_window(meta):
-  if set(meta) != {'window','params','size'}: raise ValueError('invalid XDNA window metadata')
+  if set(meta) != {'window','params','size','batch'}: raise ValueError('invalid XDNA window metadata')
+  if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_WINDOW_BATCH: raise ValueError('invalid XDNA window batch size')
   w,params = meta['window'],meta['params']
   if not isinstance(w,dict) or set(w) != {'axes','chunk'}: raise ValueError('invalid XDNA window plan')
   if not isinstance(w['axes'],list) or len(w['axes']) > 8: raise ValueError('invalid XDNA window axes')
   if type(w['chunk']) is not int or w['chunk'] < 1: raise ValueError('invalid XDNA window chunk')
   if not isinstance(params,list) or not 1 <= len(params) <= 16: raise ValueError('invalid XDNA window parameters')
   if type(meta['size']) is not int or not 0 < meta['size'] <= 16384 or meta['size']%64: raise ValueError('invalid XDNA window packet')
-  end,args = round_up(4*(2*len(w['axes'])+len(params)),64),[]
+  # An explicit active word follows coords, ends and parameter bases. It makes
+  # padded packets no-ops even when this plan has no selected outer loops.
+  end,args = round_up(4*(2*len(w['axes'])+len(params)+1),64),[]
   for p in params:
     if not isinstance(p,dict) or set(p) != {'offset','size','buffer_size','scalar','write','base','itemsize','step','bounds'}:
       raise ValueError('invalid XDNA window parameter')
@@ -231,7 +236,7 @@ def window_plan(uops:list[UOp]):
         shift = UOp.variable('xdna_lane',0,chunk-1,dtypes.int32) if chunk > 1 else UOp.const(0,dtypes.int32)
         at_tile = aliases | residuals | ({chosen[-1]:aliases[chosen[-1]]+shift} if count else {})
         at_base = aliases | {r:r.const_like(0) for r in ranges[count:]}
-        result,offset = [],round_up(4*(2*count+len(params)),64)
+        result,offset = [],round_up(4*(2*count+len(params)+1),64)
         for p in params:
           scalar,itemsize = p.addrspace == AddrSpace.ALU,p.dtype.itemsize
           base,size,step = UOp.const(0,dtypes.int32),p.max_numel()*itemsize,1
@@ -258,7 +263,7 @@ def window_plan(uops:list[UOp]):
                          'write':any(u.op is Ops.STORE and u.src[0].buf_uop is p for u in uops),'base':expression(base,refs),
                          'itemsize':itemsize,'step':step,'bounds':[int(p.vmin),int(p.vmax)] if scalar else None})
           offset += size
-        return {'window':{'axes':axis_exprs,'chunk':chunk},'params':result,'size':round_up(offset,64)}
+        return {'window':{'axes':axis_exprs,'chunk':chunk},'params':result,'size':round_up(offset,64),'batch':MAX_WINDOW_BATCH}
       meta = plan(1)
       if meta['size'] > 16384: continue
       lo,hi = 1,int(chosen[-1].src[0].vmax) if count else 1
@@ -267,6 +272,8 @@ def window_plan(uops:list[UOp]):
         if plan(mid)['size'] <= 16384: lo = mid
         else: hi = mid-1
       meta = plan(lo)
+      windows = prod(int(r.src[0].vmax) for r in chosen[:-1])*ceildiv(int(chosen[-1].src[0].vmax),lo) if chosen else 1
+      meta['batch'] = min(MAX_WINDOW_BATCH,windows)
       validate_window(meta)
       return chosen,params,meta
     except (NotImplementedError,ValueError): continue

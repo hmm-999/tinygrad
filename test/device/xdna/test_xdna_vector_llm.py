@@ -1,4 +1,4 @@
-import contextlib, io, os, pathlib, sys, tempfile, unittest
+import contextlib, hashlib, io, json, os, pathlib, sys, tempfile, unittest
 from unittest.mock import patch
 from extra.xdna import vector_llm
 from tinygrad.runtime.ops_xdna import XDNAProgram
@@ -93,5 +93,52 @@ class TestXDNAVectorLLM(unittest.TestCase):
          patch.dict(os.environ,{'XDNA_PEANO':'peano','XDNA_AIECC':'aiecc'}):
       vector_llm.main(['--run','--tokens','4'])
     run.assert_called_once()
+
+  def test_manifest_records_loaded_bytes_before_execution_and_deduplicates(self):
+    path = self.directory/'run.json'
+    source = b'generated kernel source'
+    (self.directory/'kernel.cpp').write_bytes(source)
+    artifact = {'directory':str(self.directory),'fingerprint':'build-fingerprint','commands':[['peano/bin/clang++'],['aiecc']],
+                'artifact_hashes':{'kernel.pdi':'deliberately wrong cached hash','insts.bin':'not trusted'}}
+    def original(program,*args): program.meta = {'gemm':{}}
+    with patch.object(XDNAProgram,'__init__',original), patch.object(vector_llm,'build',return_value=artifact):
+      with vector_llm.RunManifest(path,['examples.xdna_llm','--verify'],'peano','aiecc') as tracker:
+        with vector_llm.vector_gemm(self.directory,'peano','aiecc',tracker):
+          first,second = XDNAProgram(None),XDNAProgram(None)
+          report = json.loads(path.read_text())
+          self.assertEqual(report['status'],'running')
+          self.assertEqual(len(report['artifacts']),1)
+          entry = report['artifacts'][0]
+          self.assertEqual(entry['payload_sha256'],{'kernel.pdi':hashlib.sha256(first.pdi).hexdigest(),
+                                                   'insts.bin':hashlib.sha256(first.instructions).hexdigest()})
+          self.assertEqual((first.pdi,first.instructions),(second.pdi,second.instructions))
+          self.assertEqual(entry['source_sha256'],hashlib.sha256(source).hexdigest())
+          self.assertEqual(entry['build_fingerprint'],artifact['fingerprint'])
+          self.assertEqual(entry['commands'],artifact['commands'])
+      report = json.loads(path.read_text())
+      self.assertEqual(report['status'],'completed')
+      self.assertEqual(report['toolchain'],{'peano':'peano','aiecc':'aiecc'})
+
+  def test_main_manifest_survives_model_validation_failure(self):
+    path = self.directory/'failed.json'
+    (self.directory/'kernel.cpp').write_text('generated source')
+    artifact = {'directory':str(self.directory),'fingerprint':'fingerprint','commands':[]}
+    error = AssertionError('logits exceed tolerance')
+    def original(program,*args): program.meta = {'gemm':{}}
+    def model():
+      XDNAProgram(None)
+      self.assertEqual(json.loads(path.read_text())['status'],'running')
+      raise error
+    with patch.object(XDNAProgram,'__init__',original), patch.object(vector_llm,'build',return_value=artifact), \
+         patch('examples.xdna_llm.main',side_effect=model), contextlib.redirect_stdout(io.StringIO()), \
+         patch.dict(os.environ,{'XDNA_PEANO':'peano','XDNA_AIECC':'aiecc'}):
+      with self.assertRaises(AssertionError) as caught:
+        vector_llm.main(['--run','--manifest',str(path),'--tokens','4'])
+      self.assertIs(caught.exception,error)
+      self.assertIs(XDNAProgram.__init__,original)
+    report = json.loads(path.read_text())
+    self.assertEqual((report['status'],report['error_type']),('failed','AssertionError'))
+    self.assertEqual(report['model_argv'],['examples.xdna_llm','--tokens','4','--verify'])
+    self.assertEqual(len(report['artifacts']),1)
 
 if __name__ == '__main__': unittest.main()

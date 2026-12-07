@@ -100,29 +100,52 @@ class XDNAProgram(Program['XDNADevice']):
       return elapsed if wait else None
 
   def _window(self, args, wait, timeout):
-    elapsed = 0.0
-    for coords,ends,bases in window_steps(self.meta,args):
-      packet,transfers = bytearray(self.meta['size']),[]
-      header = coords+ends+bases
-      struct.pack_into('<'+'i'*len(header),packet,0,*header)
-      for arg,(_,_,dtype,_),p,base in zip(args,self.signature,self.meta['params'],bases):
-        if p['scalar']: struct.pack_into('<'+unwrap(dtype.fmt),packet,p['offset'],arg)
-        else:
-          itemsize,step = p['itemsize'],p['step']
-          lo = max(0,(-base+step-1)//step)
-          hi = min(p['size']//itemsize,(p['buffer_size']//itemsize-base+step-1)//step)
-          if hi <= lo: continue
-          offset,size = p['offset']+lo*itemsize,(hi-lo)*itemsize
-          source = strided_storage_view(arg+(base+lo*step)*itemsize,hi-lo,itemsize,step)
-          memoryview(packet)[offset:offset+size].cast(STORAGE_FORMATS[itemsize])[:] = source
-          if p['write']: transfers.append((source,offset,size))
-      self.dev.packet_in.write(packet)
-      self.dev.packet_out.write(b'\xa5'*len(packet))
+    size,batch = self.meta['size'],self.meta['batch']
+    inp,out = (self.dev.packet_in,self.dev.packet_out) if batch == 1 else (self.dev.batch_in,self.dev.batch_out)
+    elapsed,used = 0.0,0
+    packet = bytearray(size*batch)
+    transfers:list[tuple[memoryview,int,int]] = []
+    pending:dict[int,list[tuple[int,int]]] = {}
+    def dispatch():
+      nonlocal elapsed,used,packet,transfers,pending
+      inp.write(packet)
+      out.write(b'\xa5'*len(packet))
       start = time.perf_counter()
-      self.dev.raw.run([self.dev.packet_in,self.dev.packet_out],timeout_ms=10000 if timeout is None else timeout)
+      self.dev.raw.run([inp,out],timeout_ms=10000 if timeout is None else timeout)
       elapsed += time.perf_counter()-start
-      result = self.dev.packet_out.read(len(packet))
-      for dest,offset,size in transfers: dest[:] = memoryview(result)[offset:offset+size].cast(STORAGE_FORMATS[dest.itemsize])
+      result = out.read(used*size)
+      for dest,offset,length in transfers: dest[:] = memoryview(result)[offset:offset+length].cast(STORAGE_FORMATS[dest.itemsize])
+      packet,transfers,pending,used = bytearray(size*batch),[],{},0
+    for coords,ends,bases in window_steps(self.meta,args):
+      staging,spans = [],{}
+      for i,(arg,p,base) in enumerate(zip(args,self.meta['params'],bases)):
+        if p['scalar']: continue
+        itemsize,step = p['itemsize'],p['step']
+        lo = max(0,(-base+step-1)//step)
+        hi = min(p['size']//itemsize,(p['buffer_size']//itemsize-base+step-1)//step)
+        if hi <= lo: continue
+        address = arg+(base+lo*step)*itemsize
+        staging.append((address,p['offset']+lo*itemsize,hi-lo,itemsize,step,p['write']))
+        if p['write']: spans[i] = (address,address+((hi-lo-1)*step+1)*itemsize)
+      # A writable window also supplies the old bytes for masked stores and may
+      # read its own parameter. Scatter earlier results before reading overlapping
+      # storage again. Separate writable parameter aliases are rejected by __call__.
+      if any(max(lo,a) < min(hi,b) for i,(lo,hi) in spans.items() for a,b in pending.get(i,[])): dispatch()
+      slot = used*size
+      header = coords+ends+bases+[1]
+      struct.pack_into('<'+'i'*len(header),packet,slot,*header)
+      for arg,(_,_,dtype,_),p in zip(args,self.signature,self.meta['params']):
+        if p['scalar']: struct.pack_into('<'+unwrap(dtype.fmt),packet,slot+p['offset'],arg)
+      for address,offset,count,itemsize,step,write in staging:
+        source = strided_storage_view(address,count,itemsize,step)
+        offset,length = slot+offset,count*itemsize
+        memoryview(packet)[offset:offset+length].cast(STORAGE_FORMATS[itemsize])[:] = source
+        if write: transfers.append((source,offset,length))
+      for i,span in spans.items(): pending.setdefault(i,[]).append(span)
+      used += 1
+      if used == batch: dispatch()
+    # Remaining zero-filled slots have active=0 and perform no tensor work.
+    if used: dispatch()
     return elapsed if wait else None
 
   def _gather(self, args, wait, timeout):
@@ -263,7 +286,7 @@ class XDNADevice(Compiled):
       if self.raw.metadata.cols != 8 or self.raw.metadata.core.row_count != 4:
         raise RuntimeError("this XDNA backend currently targets the 8-column XDNA2 array")
       self.packet_in, self.packet_out = self.raw.alloc(MAX_PACKET_BYTES), self.raw.alloc(MAX_PACKET_BYTES)
-      # Keep normal kernels' cache-sync footprint small; only GEMM uses this pair.
+      # Keep unbatched kernels' cache-sync footprint small.
       self.batch_in, self.batch_out = self.raw.alloc(MAX_PACKET_BYTES*MAX_GEMM_BATCH), self.raw.alloc(MAX_PACKET_BYTES*MAX_GEMM_BATCH)
       super().__init__(device, XDNAAllocator(self), XDNAProgram, arch='aie2p')
     except BaseException:

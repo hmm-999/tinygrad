@@ -176,9 +176,9 @@ results are checked with tolerances against independent references.
   and an explicit **8 KiB stack** occupy tile data memory. Compiler stack reports
   conservatively bound generated frames, with 1 KiB reserved for support code.
   The linker also checks tile program-memory capacity.
-- GEMM submits up to **16 packets per driver command**, with separate **256 KiB**
+- GEMM and window kernels submit up to **16 packets per driver command**, with separate **256 KiB**
   input/output host BOs. The tile consumes one packet at a time, so tile SRAM use
-  does not grow. Other kernels retain their smaller BOs and cache-sync footprint.
+  does not grow. Unbatched kernels retain their smaller BOs and cache-sync footprint.
   Packet sizing covers both input storage and the complete output tile. Small-K
   matrices can have a larger output than input; `[5,2] @ [2,2000]` is a regression
   case for this bound.
@@ -514,10 +514,11 @@ also contains model-specific kernels and a Q4NX weight-layout converter.
 Those are useful architectural references. This tinygrad change implements
 bounded staging for the existing tensor operations; it still materializes
 attention intermediates and uses one compute tile with synchronous submission.
-GEMM packet batching and bulk host copies are implemented. Fused online attention,
-direct strided DMA, vector/matrix instructions, and work across multiple tiles
-remain separate performance work. No FastFlowLM, XRT, or HRX library is linked into this
-runtime.
+GEMM/window packet batching and bulk host copies are implemented. Fused online
+attention, direct strided DMA, production vector/matrix arithmetic, and work across
+multiple tiles remain separate performance work. The vector GEMM candidate is
+diagnostic only, with the accuracy limits documented below. No FastFlowLM, XRT,
+or HRX library is linked into this runtime.
 
 This is compatible with a compiler backend. An XDNA overlay contains executable
 code for fixed compute processors plus stream-switch configuration; its control
@@ -599,8 +600,67 @@ The measured breakdown was:
 
 Gather took under 0.01 s in each phase. GEMM accounts for about 95% of prefill
 and 69% of replay. Replay uses 4,194 matrix submissions and 17,760 windowed
-submissions. Faster matrix arithmetic is a measured opportunity, while reducing
-the many windowed submissions remains separate work.
+submissions. These measurements precede window batching below. Faster matrix
+arithmetic and fewer window submissions address separate parts of the cost.
+
+### Batching independent windows
+
+Window kernels now stream up to sixteen packets through one DMA submission,
+using the same tile arithmetic and the existing raw amdxdna interface. Each
+packet includes an active word after the coordinate/end/base header. Unused
+slots are zero-filled and skip the inner kernel, including kernels without
+selected outer loops. The generated header allocation accounts for that word;
+the compiler cache version changes with this packet contract. The generated
+batch is capped by the maximum number of windows: a single-window kernel uses
+one packet, while a six-window cache update uses six.
+
+Packing ahead requires care: a writable parameter can read its earlier result,
+and masked stores preserve old bytes from the staging envelope. Before packing
+a window whose writable storage overlaps a pending window, the runtime submits
+and scatters the earlier batch. Conservative byte spans include strided gaps.
+This preserves sequential dependencies; disjoint windows can share a submission.
+Separate overlapping writable parameter views remain rejected. Host transport
+copies integer storage bits, preserving floating-point payloads without doing
+tensor arithmetic on the CPU.
+
+The tests exercise recurrence dependencies, masked stores, nonadjacent overlap,
+strided and clipped buffers, changing symbolic positions, batch tails, byte
+canaries, and a failed dispatch that must not scatter its output. Generated C
+is also executed on the host to check that inactive packets do no inner work.
+
+The [paired window benchmark](../../extra/xdna/window_bench.py) builds actual
+renderer-generated attention reduction and cache-update kernels with identical
+C arithmetic for batches of one and sixteen. It alternates measurement order,
+checks every result against NumPy, and retests both paths after changing inputs
+and a symbolic cache position at the same addresses. Build artifacts retain
+payload hashes and compiler identity. Timing includes host packing, dispatch,
+and readback; input reset and CPU verification are outside the timed interval.
+
+```sh
+python -m extra.xdna.window_bench                  # build only
+python -m extra.xdna.window_bench --run            # three warmups, five paired samples
+```
+
+On this NPU, five paired samples after three warmups gave these median wall
+times (including load, staging, synchronization, and readback):
+
+| Kernel | Batch 1 | Batch 16 | Speed ratio | Submissions |
+| --- | ---: | ---: | ---: | ---: |
+| Attention value reduction, 9 heads × 64 channels × 1,024 tokens | 257.69 ms | 117.34 ms | 2.20× | 576 → 36 |
+| Copy 17 tokens into a 1,024-position KV cache | 2.63 ms | 1.87 ms | 1.40× | 6 → 1 |
+
+Attention's largest absolute error against NumPy was 0.00000477; cache copies
+matched exactly, including untouched bytes. Changed inputs/positions and output
+canaries passed in both modes. The benchmark deliberately compares batch 1/16;
+the production renderer selects batch 6 for that small cache-update case.
+
+The ordinary scalar SmolLM2 example also passed all four full-logit/token checks
+at the unchanged `rtol=2e-4, atol=2e-4`, completing ` capital of Italy.`. Its
+profiled JIT replay used 1,170 window submissions instead of the previous 17,760.
+Window time fell from 6.447 s to 2.554 s, and total replay from 24.971 s to
+21.205 s (1.18×). These model numbers are individual profiled runs; the paired
+kernel measurements above provide the repeated comparison. Matrix arithmetic
+and its 4,194 replay submissions are unchanged.
 
 ### Experimental vector comparisons
 
@@ -614,6 +674,7 @@ python -m extra.xdna.vector_bench --run
 # The model experiment always enables full-logit CPU verification.
 python -m extra.xdna.vector_llm --run --model /tmp/smollm2-135m-instruct \
   --tokens 4 --max-context 1024 --kv-dtype float32 --profile /tmp/xdna-vector-model.json \
+  --manifest /tmp/xdna-vector-manifest.json \
   --prompt 'Paris is the capital of France. Berlin is the capital of Germany. Rome is the'
 ```
 
@@ -688,6 +749,33 @@ accuracy across runs or inputs. The initial unexplained failure and independentl
 reproduced primitive numerical differences remain recorded. The vector path stays
 an explicitly requested diagnostic experiment with mandatory CPU verification;
 it is not selected by `DEV=XDNA` or by the ordinary LLM example.
+
+A later eight-token rerun of the original unbatched two-context path passed all
+logit/token checks, including five JIT replay steps. PDI/instruction/source/build
+manifest hashes recorded before and after execution were unchanged. Rebuilding
+with the original scratch builder also reproduced the retained binaries exactly;
+its arithmetic source and compiler flags match the tracked builder. However,
+the original failing run did not record binary hashes, and its artifact files
+were subsequently rebuilt. This audit narrows the uncertainty without proving
+what caused or fixed that failure. Passing model runs also do not remove the
+independently reproduced primitive FP32 differences.
+
+The optional `--manifest` now records hashes of the exact payload bytes selected
+by the model wrapper, generated source, build fingerprint/commands, tool paths,
+and model arguments. It updates before execution and retains a failed status if
+validation raises, so a later rebuild need not erase the failed run's identity.
+
+Combining the experimental vector GEMM with window batching passed another
+eight-token run at the same full-logit/token gate. Both GEMM payload hashes
+matched the recorded pre-batching baseline. Across the five JIT replay steps in
+each run, median total time changed from 14.506 s to 9.318 s; median window time
+changed from 6.161 s to 2.110 s, with 17,760 → 1,170 window submissions. The
+largest logit error across either run was 0.00008679. These are before/after
+model runs rather than alternating paired samples: GEMM time also varied from
+7.137 s to 6.203 s despite unchanged GEMM payloads and submission counts. The
+whole-model speed ratio therefore must not all be attributed to batching. The
+paired window benchmark isolates that change more directly. This additional
+passing run does not promote the vector candidate to the default backend.
 
 ## Validation and debugging
 
