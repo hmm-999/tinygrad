@@ -1,6 +1,7 @@
 from typing import Iterator
 import functools, itertools
 from dataclasses import dataclass, field, replace
+from tinygrad.dtype import dtypes
 from tinygrad.uop.ops import PatternMatcher, UPat, Ops, UOp, resolve, GroupOp, graph_rewrite, sint, AxisType, rewrite_group, broadcast_axes
 from tinygrad.uop.ops import gate_kernel_sink, StageOpts
 from tinygrad.uop.symbolic import symbolic, pm_simplify_valid, pm_drop_and_clauses
@@ -45,7 +46,14 @@ def realize_xdna_reduction(ctx:IndexingContext, tr:UOp) -> None:
   # operands before broadcasting them into a matrix product. The expanded
   # product itself must stay fused with the reduction.
   values = [tr]
-  if (src:=tr.src[0].base).op is Ops.MUL: values += [s.base for s in src.src]
+  if (src:=tr.src[0].base).op is Ops.MUL:
+    for s in src.src:
+      operand = s.base
+      # Keep explicit BF16 widening fused with the product. Materializing the
+      # cast would turn typed BF16 storage into an unrelated FP32 allocation.
+      if operand.op is Ops.CAST and operand.dtype == dtypes.float32 and operand.src[0].dtype == dtypes.bfloat16:
+        operand = operand.src[0].base
+      values.append(operand)
   for s in values:
     if s.op not in ALWAYS_CONTIGUOUS:
       ctx.realize_map[s] = ctx.non_removable[s] = None

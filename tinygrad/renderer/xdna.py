@@ -3,7 +3,7 @@ import hashlib, json, os, pathlib, struct, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import Target, round_up
 from tinygrad.renderer import Compiler, CompileError
-from tinygrad.renderer.cstyle import ClangRenderer
+from tinygrad.renderer.cstyle import ClangRenderer, create_non_native_float_pats, pm_bf16_ushort_const, pm_narrow_uint
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, match_gemm, render_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
 from tinygrad.renderer.xdna_window import window_plan
@@ -141,17 +141,19 @@ class XDNACompiler(Compiler):
     self.peano, self.aiecc = os.environ.get('XDNA_PEANO', ''), os.environ.get('XDNA_AIECC', '')
     if not self.peano or not self.aiecc: raise RuntimeError("XDNA compilation needs XDNA_PEANO and XDNA_AIECC; enter the Nix dev shell")
     fingerprint = hashlib.sha256((self.peano+'\0'+self.aiecc).encode()).hexdigest()[:16]
-    super().__init__(f'compile_xdna_v8_{fingerprint}')
+    super().__init__(f'compile_xdna_v9_{fingerprint}')
 
   def compile(self, src:str) -> bytes:
     spec = json.loads(src)
     with tempfile.TemporaryDirectory(prefix='tinygrad-xdna-') as tmp:
       root = pathlib.Path(tmp)
-      (root/'kernel.c').write_text(spec['source'])
+      cxx = spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
+      filename = 'kernel.cpp' if cxx else 'kernel.c'
+      (root/filename).write_text(spec['source'])
       (root/'design.mlir').write_text(tile_program(spec['size'],spec.get('batch',1)))
       commands = [
-        [self.peano+'/bin/clang', '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin', '-fno-math-errno',
-         '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', 'kernel.c', '-o', 'kernel.o'],
+        [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',
+         '-fno-math-errno', '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', filename, '-o', 'kernel.o'],
         [self.aiecc, 'design.mlir', '--peano='+self.peano, '--get-pdi', '--get-npu-insts', '--pdi-name=kernel.pdi',
          '--npu-insts-name=insts.bin', '--output-dir='+tmp],
       ]
@@ -176,15 +178,24 @@ class XDNARenderer(ClangRenderer):
   has_shared = False
   buffer_suffix = ''
   code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC:lambda x,dtype:f'tg_truncf({x})'}
-  type_map = {**ClangRenderer.type_map, dtypes.int64:'long long', dtypes.uint64:'unsigned long long'}
-  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:ctx.render_range(x))]) \
+  type_map = {**ClangRenderer.type_map, dtypes.int64:'long long', dtypes.uint64:'unsigned long long', dtypes.bfloat16:'unsigned short'}
+  # Keep BF16 storage and casts visible for typed GEMM matching. Generic BF16
+  # arithmetic still widens to FP32 and explicitly rounds its result to BF16.
+  extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16,))
+  string_rewrite = pm_bf16_ushort_const + PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:ctx.render_range(x))]) \
     + ClangRenderer.string_rewrite
 
   def __init__(self, target:Target): self.target, self.compiler = target, XDNACompiler()
   def supported_dtypes(self): return {dtypes.bool, dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.uint16,
-                                     dtypes.int32, dtypes.uint32, dtypes.int64, dtypes.uint64, dtypes.float32}
+                                     dtypes.int32, dtypes.uint32, dtypes.int64, dtypes.uint64, dtypes.float32, dtypes.bfloat16}
 
   def render_cast(self, u:UOp, val:str) -> str:
+    if dtypes.bfloat16 in (u.dtype,u.src[0].dtype):
+      if (u.src[0].dtype,u.dtype) not in ((dtypes.bfloat16,dtypes.float32),(dtypes.float32,dtypes.bfloat16)):
+        raise NotImplementedError('XDNA BF16 casts require a float32 intermediate')
+      function = 'tg_bf16_to_float' if u.src[0].dtype == dtypes.bfloat16 else 'tg_float_to_bf16'
+      if u.max_numel() == 1: return f'{function}({val})'
+      return f'({self.render_type(u)}){{' + ','.join(f'{function}(({val})[{i}])' for i in range(u.max_numel())) + '}'
     if u.dtype in (dtypes.int64, dtypes.uint64) and u.src[0].dtype == dtypes.float32:
       if u.max_numel() == 1: return f'({self.render_type(u)})tg_ftoi64({val})'
       return f'({self.render_type(u)}){{' + ','.join(f'tg_ftoi64(({val})[{i}])' for i in range(u.max_numel())) + '}'
@@ -194,7 +205,8 @@ class XDNARenderer(ClangRenderer):
     if any(u.dtype == dtypes.float64 for u in uops): raise NotImplementedError("XDNA float64 arithmetic is unsupported")
     total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
     if total > MAX_PACKET_BYTES and (gather:=match_gather(uops)) is not None: return render_gather(gather)
-    if total > MAX_PACKET_BYTES and (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
+    if (total > MAX_PACKET_BYTES or any(u.op is Ops.PARAM and u.dtype == dtypes.bfloat16 for u in uops)) and \
+        (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
     self.tiling, self.windowing = None, None
     if total > MAX_PACKET_BYTES:
       try: self.tiling = affine_tiles(uops)
@@ -220,6 +232,20 @@ class XDNARenderer(ClangRenderer):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     source = super().render_kernel(function_name, kernel, bufs, uops, prefix)
+    if any(u.dtype == dtypes.bfloat16 for u in uops):
+      # Match Clang's manual BF16 conversions: widening preserves all storage
+      # bits, narrowing uses ties-to-even and retains NaN payload information.
+      source = '''static inline float tg_bf16_to_float(unsigned short x) {
+  union { unsigned int u; float f; } v = {.u=(unsigned int)x << 16};
+  return v.f;
+}
+static inline unsigned short tg_float_to_bf16(float x) {
+  union { float f; unsigned int u; } v = {.f=x};
+  if ((0u-v.u) & 0x7f800000u) v.u += ((v.u >> 16) & 1u)+0x7fffu;
+  else if (v.u & 0xffffu) v.u |= 0x10000u;
+  return (unsigned short)(v.u >> 16);
+}
+'''+source
     if any(u.op is Ops.CAST and u.dtype in (dtypes.int64,dtypes.uint64) and u.src[0].dtype == dtypes.float32 for u in uops):
       # The target's compiler-rt has integer arithmetic and integer-to-float
       # conversions, but no __fix[uns]sfdi. Use the IEEE significand/exponent.

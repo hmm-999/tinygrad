@@ -15,7 +15,7 @@ from types import SimpleNamespace
 REPO = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(REPO))
 from tinygrad.renderer.xdna import MAX_PACKET_BYTES, tile_program
-from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_layout, gemm_packet_count, render_gemm, validate_gemm
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, gemm_packet_count, render_gemm, validate_gemm
 
 CASES = {'decode':(1,576,1536), 'prefill':(16,576,1536), 'head':(1,576,49152), 'tail':(5,129,67)}
 FLAGS = ['--target=aie2p-none-unknown-elf','-O2','-c','-ffreestanding','-fno-builtin','-fno-math-errno',
@@ -29,6 +29,7 @@ def metadata(m:int,k:int,n:int) -> dict:
   return meta
 
 def vector_source(meta:dict) -> str:
+  if gemm_input_itemsize(meta['gemm']) != 4: raise ValueError('FP32 vector experiment requires float32 GEMM storage')
   tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'])
   scalar = f'''for (unsigned int k=0; k<header[2]; k++)
     for (unsigned int m=0; m<header[0]; m++)
@@ -63,6 +64,7 @@ extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
 
 def build(meta:dict,mode:str,root:pathlib.Path,peano:str,aiecc:str) -> dict:
   validate_gemm(meta)
+  if gemm_input_itemsize(meta['gemm']) != 4: raise ValueError('FP32 vector experiment requires float32 GEMM storage')
   if mode not in ('scalar','vector'): raise ValueError('mode must be scalar or vector')
   source = json.loads(render_gemm(meta))['source'] if mode == 'scalar' else vector_source(meta)
   design = tile_program(meta['size'],meta['batch'])

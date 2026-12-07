@@ -5,6 +5,14 @@ from extra.xdna import vector_bench as bench
 from tinygrad.renderer.xdna_gemm import gemm_layout
 
 class TestXDNAVectorBench(unittest.TestCase):
+  def test_float32_experiment_rejects_bf16_storage(self):
+    meta = bench.metadata(1,576,1536)
+    meta['gemm']['input_dtype'] = 'bfloat16'
+    meta['size'] = gemm_layout(meta['gemm']['shape'],2)[-1]
+    for p in meta['params'][:2]: p['buffer_size'] //= 2
+    with self.assertRaisesRegex(ValueError,'float32 GEMM storage'): bench.vector_source(meta)
+    with self.assertRaisesRegex(ValueError,'float32 GEMM storage'): bench.build(meta,'vector',pathlib.Path('/unused'),'unused','unused')
+
   def test_build_cache_requires_matching_source_and_intact_artifacts(self):
     def compile_artifacts(command, *, cwd, **kwargs):
       if command[0].endswith(('clang','clang++')): (cwd/'kernel.su').write_text('kernel\t128\tstatic\n')

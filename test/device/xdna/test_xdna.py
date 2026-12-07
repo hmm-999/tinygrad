@@ -186,6 +186,50 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_bf16(self):
+    import numpy as np
+    from tinygrad import Tensor, TinyJit
+    from tinygrad.runtime.ops_xdna import XDNAProgram
+    words = np.arange(65536,dtype=np.uint16)
+    values = Tensor(words,device='XDNA').bitcast(dtypes.bfloat16)
+    np.testing.assert_array_equal(values.float().numpy().view(np.uint32),words.astype(np.uint32)<<16)
+    # Compare narrowing to the CPU renderer, including ties, underflow, overflow,
+    # both zero signs, and NaNs whose payload exists only below the BF16 boundary.
+    bits = np.array([0,0x80000000,1,0x007fffff,0x00800000,0x3f807fff,0x3f808000,0x3f808001,
+                     0x3f818000,0x7f7fffff,0x7f800000,0xff800000,0x7f800001,0x7fc00000,0xff800001],np.uint32)
+    expected = Tensor(bits.view(np.float32),device='CPU').cast(dtypes.bfloat16).bitcast(dtypes.uint16).numpy()
+    actual = Tensor(bits.view(np.float32),device='XDNA').cast(dtypes.bfloat16).bitcast(dtypes.uint16).numpy()
+    np.testing.assert_array_equal(actual,expected)
+    rng = np.random.default_rng(77)
+    def data(shape):
+      bits = rng.normal(size=shape).astype(np.float32).view(np.uint32)
+      words = ((bits+0x7fff+((bits>>16)&1))>>16).astype(np.uint16)
+      return words,(words.astype(np.uint32)<<16).view(np.float32)
+    def tensor(words): return Tensor(words,device='XDNA').bitcast(dtypes.bfloat16).realize()
+    seen,original = [],XDNAProgram._gemm
+    def counted(program,*args,**kwargs):
+      seen.append(program.meta['gemm'].get('input_dtype','float32'))
+      return original(program,*args,**kwargs)
+    with patch.object(XDNAProgram,'_gemm',counted):
+      for m,k,n,at,bt in ((1,576,1536,False,False),(16,576,1536,False,True),(5,2,2000,False,False),
+                           (5,129,67,True,True),(5,65,7,False,False)):
+        with self.subTest(bf16_shape=(m,k,n),transpose=(at,bt)):
+          aw,a = data((m,k))
+          bw,b = data((k,n))
+          ta,tb = tensor(aw.T.copy()).T if at else tensor(aw),tensor(bw.T.copy()).T if bt else tensor(bw)
+          actual = ta.float().matmul(tb.float(),dtype=dtypes.float32).numpy()
+          np.testing.assert_allclose(actual,a@b,rtol=3e-4,atol=2e-4,equal_nan=False)
+      @TinyJit
+      def run(a,b): return a.float().matmul(b.float(),dtype=dtypes.float32).realize()
+      for i in range(4):
+        aw,a = data((5,129))
+        bw,b = data((129,67))
+        actual = run(tensor(aw),tensor(bw)).numpy()
+        np.testing.assert_allclose(actual,a@b,rtol=3e-4,atol=2e-4,equal_nan=False)
+        # Switch payloads before the next replay; every GEMM must reset its tile.
+        np.testing.assert_array_equal((Tensor([i],device='XDNA',dtype=dtypes.int32)+1).numpy(),[i+1])
+    self.assertEqual(seen,['bfloat16']*9)
+
   def check_context_cache(self):
     from tinygrad.renderer.xdna import XDNACompiler
     compiler = XDNACompiler()
@@ -222,6 +266,7 @@ class TestXDNAHardware(unittest.TestCase):
   # NumPy references; context switches and JIT replay use fresh input values.
   def test_numeric_suite(self):
     self.check_context_cache()
+    self.check_bf16()
     import numpy as np
     from tinygrad import Tensor, TinyJit
     rng = np.random.default_rng(42)

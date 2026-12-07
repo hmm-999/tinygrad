@@ -2,11 +2,11 @@ from __future__ import annotations
 import ctypes, json, os, pathlib, struct, time
 from typing import Literal
 from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
-from tinygrad.dtype import AddrSpace
+from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ceildiv, prod, unwrap, getenv
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
-from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
+from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_window import validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
@@ -55,6 +55,11 @@ class XDNAProgram(Program['XDNADevice']):
       if (space == AddrSpace.ALU) != p['scalar'] or prod(to_max_shape(shape))*dtype.itemsize != p['buffer_size']:
         raise ValueError("XDNA argument storage does not match its signature")
       if 'window' in self.meta and p['itemsize'] != dtype.itemsize: raise ValueError('XDNA window element size does not match its signature')
+    if 'gemm' in self.meta:
+      g = self.meta['gemm']
+      input_dtype = dtypes.bfloat16 if gemm_input_itemsize(g) == 2 else dtypes.float32
+      if any(self.signature[role][2] != dtype for role,dtype in zip(g['roles'],(input_dtype,input_dtype,dtypes.float32))):
+        raise ValueError('XDNA GEMM dtypes do not match its signature')
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA currently uses a single tile per kernel")
@@ -182,7 +187,8 @@ class XDNAProgram(Program['XDNADevice']):
   def _gemm(self, args, wait, timeout):
     g = self.meta['gemm']
     m,n,_ = g['shape']
-    tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'])
+    itemsize = gemm_input_itemsize(g)
+    tm,tn,tk,aoff,boff,size = gemm_layout(g['shape'],itemsize)
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
     abase,bbase = g['bases']
@@ -211,8 +217,8 @@ class XDNAProgram(Program['XDNADevice']):
         for ki,(ashift,bshift,depth,reset) in enumerate(reduction_tiles(g,tk)):
           base = used*size
           struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
-          pack_rectangle(packet,base+aoff,a+4*(abase+row*am+ashift),rows,depth,am,ak,tk)
-          pack_rectangle(packet,base+boff,b+4*(bbase+bshift+col*bn),depth,cols,bk,bn,tn)
+          pack_rectangle(packet,base+aoff,a+itemsize*(abase+row*am+ashift),rows,depth,am,ak,tk,itemsize)
+          pack_rectangle(packet,base+boff,b+itemsize*(bbase+bshift+col*bn),depth,cols,bk,bn,tn,itemsize)
           if ki+1 == k_packets: finished.append((used,row,col,rows,cols))
           used += 1
           if used == batch:
@@ -231,23 +237,24 @@ def strided_storage_view(address:int, count:int, itemsize:int, step:int) -> memo
   span = ((count-1)*step+1)*itemsize
   return memoryview((ctypes.c_ubyte*span).from_address(address)).cast('B').cast(STORAGE_FORMATS[itemsize])[::step]
 
-def pack_rectangle(packet:bytearray, offset:int, address:int, rows:int, cols:int, row_stride:int, col_stride:int, pitch:int):
-  """Copy float32 storage as bits; all multiply/add/reduction work stays on the NPU."""
+def pack_rectangle(packet:bytearray, offset:int, address:int, rows:int, cols:int, row_stride:int, col_stride:int, pitch:int, itemsize:int=4):
+  """Copy FP32/BF16 storage as bits; all multiply/add/reduction work stays on the NPU."""
+  if type(itemsize) is not int or itemsize not in (2,4): raise ValueError('invalid XDNA rectangle element size')
   if min(rows,cols,row_stride,col_stride,offset) < 0 or pitch < cols: raise ValueError('invalid XDNA rectangle layout')
   if not rows or not cols: return
-  dest_size = ((rows-1)*pitch+cols)*4
+  dest_size = ((rows-1)*pitch+cols)*itemsize
   if offset+dest_size > len(packet): raise ValueError('XDNA rectangle outside packet')
   if col_stride == 1 and (rows == 1 or row_stride == cols == pitch):
-    packet[offset:offset+rows*cols*4] = ctypes.string_at(address,rows*cols*4)
+    packet[offset:offset+rows*cols*itemsize] = ctypes.string_at(address,rows*cols*itemsize)
     return
-  source = strided_storage_view(address,(rows-1)*row_stride+(cols-1)*col_stride+1,4,1)
-  dest = memoryview(packet)[offset:offset+dest_size].cast('I')
+  source = strided_storage_view(address,(rows-1)*row_stride+(cols-1)*col_stride+1,itemsize,1)
+  dest = memoryview(packet)[offset:offset+dest_size].cast(STORAGE_FORMATS[itemsize])
   if col_stride == 1:
     for r in range(rows): dest[r*pitch:r*pitch+cols] = source[r*row_stride:r*row_stride+cols]
   elif row_stride == 1:
     for c in range(cols): dest[c::pitch] = source[c*col_stride:c*col_stride+rows]
   elif col_stride == 0:
-    for r in range(rows): dest[r*pitch:r*pitch+cols] = memoryview(source[r*row_stride:r*row_stride+1].tobytes()*cols).cast('I')
+    for r in range(rows): dest[r*pitch:r*pitch+cols] = memoryview(source[r*row_stride:r*row_stride+1].tobytes()*cols).cast(STORAGE_FORMATS[itemsize])
   else:
     for r in range(rows):
       dest[r*pitch:r*pitch+cols] = source[r*row_stride:r*row_stride+(cols-1)*col_stride+1:col_stride]

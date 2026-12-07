@@ -66,7 +66,7 @@ def vector_gemm(artifacts:pathlib.Path, peano:str, aiecc:str, manifest:RunManife
   @wraps(original)
   def initialize(program, *args, **kwargs):
     original(program,*args,**kwargs)
-    if 'gemm' not in program.meta: return
+    if 'gemm' not in program.meta or program.meta['gemm'].get('input_dtype') == 'bfloat16': return
     artifact = build(program.meta,'vector',artifacts,peano,aiecc)
     directory = pathlib.Path(artifact['directory'])
     pdi,instructions = (directory/'kernel.pdi').read_bytes(),(directory/'insts.bin').read_bytes()

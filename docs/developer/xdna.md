@@ -194,7 +194,7 @@ results are checked with tolerances against independent references.
   Proven constant strides allow the runtime to pack only the selected elements.
   The backing allocation does not have to fit in tile SRAM. See the context
   extension below for its bounds and control-flow checks.
-- Plain float32 matrix multiplication can stream both inputs and keep partial
+- Float32 and explicitly widened BF16 matrix multiplication can stream both inputs and keep partial
   sums on the tile across reduction chunks. Transposed input storage and uneven
   tails are supported, including reductions split across head and head-dimension
   axes. Batched matrices use the general renderer when their windows fit; the
@@ -215,8 +215,10 @@ results are checked with tolerances against independent references.
   window fits the packet alongside the other arguments; grouped-query attention
   uses this for shared key/value heads.
 - Float32 and integer arithmetic are supported within compiler/code-size limits.
-  Float16 and bfloat16 use tinygrad's existing software decomposition and storage
-  conversion, which flush subnormal values to zero. Float64 arithmetic is rejected.
+  BF16 storage and generic arithmetic use explicit widening/rounding, and typed
+  GEMM uses guarded native products with FP32 accumulation (described below).
+  Float16 uses tinygrad's software decomposition, which flushes subnormal values
+  to zero. Float64 arithmetic is rejected.
   Out-of-range float-to-integer conversion has no specified result, as with the
   generated C casts.
 - Overlapping writable parameter views are rejected because independently
@@ -661,6 +663,104 @@ Window time fell from 6.447 s to 2.554 s, and total replay from 24.971 s to
 21.205 s (1.18×). These model numbers are individual profiled runs; the paired
 kernel measurements above provide the repeated comparison. Matrix arithmetic
 and its 4,194 replay submissions are unchanged.
+
+### Native BF16 inputs with FP32 accumulation
+
+Explicit BF16 matrix operands can now use native AIE2P multiplication in the
+normal backend. The matcher requires each BF16 load to widen to FP32 **before**
+the multiplication, with an FP32 accumulator and output. FP32 operands are not
+narrowed automatically. For example, from the Nix shell:
+
+```python
+from tinygrad import Tensor, dtypes
+
+a = Tensor.randn(5, 129, device='XDNA').cast(dtypes.bfloat16).realize()
+b = Tensor.randn(129, 67, device='XDNA').cast(dtypes.bfloat16).realize()
+c = a.float().matmul(b.float(), dtype=dtypes.float32).realize()
+```
+
+Keep the widening casts fused with the product; explicitly realizing them first
+creates FP32 input buffers. A BF16 product widened only after multiplication is
+a different graph and does not match this specialization. Mixed input types and
+BF16 output/accumulation also use the generic path. The existing pretrained LLM
+example still widens weights and uses FP32 activations; these kernel benchmarks
+do not measure a BF16 full-model mode.
+
+The renderer preserves BF16 storage types through dtype lowering, representing
+them as unsigned 16-bit words in generated C. Generic arithmetic widens to FP32
+and explicitly rounds BF16 results. Widening preserves all storage bits;
+narrowing follows Clang's manual ties-to-even conversion with NaN payload handling.
+Unlike the previous unsupported-dtype emulation, BF16 widening preserves input
+subnormals. Forced `EMULATED_DTYPES=bfloat16` retains the emulation path and
+disables the typed GEMM match. FP16 emulation keeps its existing behavior.
+
+The XDNA scheduling rule materializes transformed BF16 operands while retaining
+their widening casts inside the matrix kernel. GEMM metadata validates two-byte
+input storage and four-byte output storage; runtime signatures must agree with
+the declared dtypes. Transport copies unsigned storage bits, including strided
+and transposed inputs. No tensor arithmetic moves to the CPU, and no new host
+runtime library is required. Peano's intrinsic headers are used at build time.
+
+[AMD's arithmetic documentation](https://xilinx.github.io/aie_api/group__group__arithmetic.html)
+distinguishes native BF16 multiplication from FP32 multiplication emulated with
+BF16 operations. Native does not imply unrestricted IEEE behavior: the primitive
+probe found subnormal product flushing and zero-sign differences. The generated
+kernel therefore checks every active input before taking its 32-column vector
+path. Each absolute BF16 word must lie within `0x2000..0x5f7f`, corresponding to
+unbiased exponents -63 through 63. Products then range from the smallest normal
+FP32 value to below its largest finite value, and two BF16 significands require
+at most 16 product bits, fitting exactly in FP32.
+
+If any active value fails this check, or the packet has fewer than 32 columns,
+the whole packet uses scalar FP32 multiplication after bit-preserving widening.
+Padding does not participate in the check. Both paths preserve K order, use
+separate multiplication and the existing FP32 adder, and share the same tile
+accumulator across packets. This preserves scalar behavior across native/scalar
+transitions; it does not establish that the existing hardware adder is IEEE-exact.
+
+The [BF16 primitive probe](../../extra/xdna/bf16_probe.py) retains compiler commands,
+assembly, payload hashes and numerical reports. A 273,072-case hardware sweep
+included all BF16 bit patterns against selected partners, guard boundaries,
+both signs, cancellation, ordered reductions and special initial accumulators.
+All 136,412 admitted product/multiply-add cases and 136,392 admitted reductions
+matched the scalar path bit for bit. The report separately retains expected
+differences outside the guard: exit 2 denotes those diagnostics; exit 3 denotes
+a failed guarded comparison.
+
+```sh
+python -m extra.xdna.bf16_probe --run --reuse --guard-sweep --modes default \
+  --report /tmp/xdna-bf16-guard.json
+python -m extra.xdna.bf16_bench --run
+```
+
+The [paired matrix benchmark](../../extra/xdna/bf16_bench.py) uses the production
+compiler, signature validation and `_gemm` transport with identical BF16 inputs
+and transposed B storage. After three warmups, five alternating pairs produced
+these median wall times, including host staging, submission and readback:
+
+| Matrix M/K/N | Scalar BF16 inputs | Guarded native BF16 | Speed ratio |
+| --- | ---: | ---: | ---: |
+| 1 / 576 / 1536 | 103.15 ms | 51.05 ms | 2.02× |
+| 17 / 576 / 1536 | 1329.87 ms | 276.14 ms | 4.82× |
+| 1 / 576 / 49152 | 3311.10 ms | 1595.35 ms | 2.08× |
+| 5 / 129 / 67 | 5.112 ms | 2.543 ms | 2.01× |
+
+Every ordinary sample passed the unchanged NumPy gate (`rtol=3e-4, atol=2e-4`),
+and paired outputs matched bit for bit. Changed inputs at the same addresses,
+input hashes and output canaries passed. A separate mixed exceptional-value
+case crossed native, scalar and native K packets and partial-column tails;
+all paired finite bits, zero/infinity signs and NaN classifications matched.
+Its CPU comparison remains diagnostic because extreme cancellation depends on
+reduction order and the existing scalar adder also has non-IEEE edge behavior.
+These are matrix-kernel results, not full-model token rates.
+
+The hardware regression suite additionally checks all 65,536 BF16 widening
+patterns, narrowing edge cases against CPU, transposed and partial matrices,
+small-K output bounds, and fresh-input JIT replay with intervening payload
+switches. Host tests cover generic BF16 operations, dtype/signature rejection,
+forced emulation, the guard boundaries and split-K transport across batches.
+The checkpoint passed 129 tests and 302 subtests with real NPU execution enabled,
+plus mypy and repository/diagnostic-tool Ruff checks.
 
 ### Experimental vector comparisons
 

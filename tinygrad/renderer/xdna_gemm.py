@@ -1,4 +1,4 @@
-"""Recognize scalar float32 matmuls and generate a bounded streaming tile kernel."""
+"""Recognize typed matmuls with float32 accumulation and bounded streaming tiles."""
 import itertools, json
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ceildiv, prod, round_up
@@ -6,30 +6,38 @@ from tinygrad.uop.ops import Ops, UOp
 
 MAX_GEMM_BATCH = 16
 
-def gemm_layout(shape):
+def gemm_input_itemsize(g):
+  if 'input_dtype' not in g: return 4
+  if g['input_dtype'] != 'bfloat16': raise ValueError('invalid GEMM input dtype')
+  return 2
+
+def gemm_layout(shape, input_itemsize=4):
+  if type(input_itemsize) is not int or input_itemsize not in (2,4): raise ValueError('invalid GEMM input itemsize')
   m, n, k = shape
   tm, tn, tk = min(4,m), min(32,n), min(64,k)
   aoff = 64
-  boff = round_up(aoff+tm*tk*4,64)
-  return tm, tn, tk, aoff, boff, round_up(max(boff+tk*tn*4,tm*tn*4),64)
+  boff = round_up(aoff+tm*tk*input_itemsize,64)
+  return tm, tn, tk, aoff, boff, round_up(max(boff+tk*tn*input_itemsize,tm*tn*4),64)
 
 def validate_gemm(meta):
   if set(meta) != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
-  if not isinstance(g,dict) or set(g) not in ({'shape','roles','strides','bases'}, {'shape','roles','strides','bases','k_axes'}):
+  if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype'} != {'shape','roles','strides','bases'}:
     raise ValueError('invalid GEMM plan')
+  input_itemsize = gemm_input_itemsize(g)
   def integers(v, length, low=0):
     return isinstance(v,list) and len(v) == length and all(type(x) is int and low <= x < 2**31 for x in v)
   if not integers(g['shape'],3,1) or not integers(g['roles'],3) or set(g['roles']) != {0,1,2}: raise ValueError('invalid GEMM dimensions')
   if not integers(g['bases'],2) or not isinstance(g['strides'],list) or len(g['strides']) != 2 or \
       not all(integers(s,2) for s in g['strides']): raise ValueError('invalid GEMM strides')
-  if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'])[-1]: raise ValueError('invalid GEMM packet size')
+  if type(meta['size']) is not int or meta['size'] != gemm_layout(g['shape'],input_itemsize)[-1]: raise ValueError('invalid GEMM packet size')
   if not isinstance(params,list) or len(params) != 3: raise ValueError('invalid GEMM parameters')
   a,b,c = g['roles']
   for i,p in enumerate(params):
     if not isinstance(p,dict) or set(p) != {'buffer_size','scalar','write'}: raise ValueError('invalid GEMM parameter')
-    if type(p['buffer_size']) is not int or p['buffer_size'] <= 0 or p['buffer_size']%4: raise ValueError('invalid GEMM storage size')
+    itemsize = 4 if i == c else input_itemsize
+    if type(p['buffer_size']) is not int or p['buffer_size'] <= 0 or p['buffer_size']%itemsize: raise ValueError('invalid GEMM storage size')
     if p['scalar'] is not False or p['write'] is not (i == c): raise ValueError('invalid GEMM argument flags')
   m,n,k = g['shape']
   axes = reduction_axes(g)
@@ -38,13 +46,13 @@ def validate_gemm(meta):
     raise ValueError('invalid GEMM reduction axes')
   if params[c]['buffer_size'] != m*n*4: raise ValueError('invalid GEMM output size')
   for i,(role,dim,stride,base) in enumerate(zip((a,b),(m,n),(g['strides'][0][0],g['strides'][1][1]),g['bases'])):
-    if (base+(dim-1)*stride+sum((d-1)*s[i] for d,*s in axes)+1)*4 > params[role]['buffer_size']:
+    if (base+(dim-1)*stride+sum((d-1)*s[i] for d,*s in axes)+1)*input_itemsize > params[role]['buffer_size']:
       raise ValueError('GEMM access outside buffer')
 
 def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],g['strides'][1][0]]])
 
 def gemm_packet_count(g):
-  tm,tn,tk,*_ = gemm_layout(g['shape'])
+  tm,tn,tk,*_ = gemm_layout(g['shape'],gemm_input_itemsize(g))
   axes = reduction_axes(g)
   return ceildiv(g['shape'][0],tm)*ceildiv(g['shape'][1],tn)*prod(d for d,_,_ in axes[:-1])*ceildiv(axes[-1][0],tk)
 
@@ -66,7 +74,7 @@ def match_gemm(uops:list[UOp]):
   stores = [u for u in uops if u.op is Ops.STORE]
   loads = [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.GLOBAL]
   if len(params) != 3 or len(buffers) != 1 or len(ranges) < 2 or len(stores) != 3 or len(loads) != 2: return None
-  if any(p.addrspace != AddrSpace.GLOBAL or p.dtype != dtypes.float32 for p in params): return None
+  if any(p.addrspace != AddrSpace.GLOBAL or p.dtype not in (dtypes.float32,dtypes.bfloat16) for p in params): return None
   acc = buffers[0]
   if acc.dtype != dtypes.float32 or acc.addrspace != AddrSpace.REG or acc.max_numel() != 1: return None
   if any(u.op in (Ops.IF,Ops.BACKEDGE,Ops.CALL,Ops.BARRIER,Ops.SPECIAL) for u in uops): return None
@@ -81,11 +89,17 @@ def match_gemm(uops:list[UOp]):
   value = update.src[1]
   if value.op is not Ops.ADD: return None
   pair = next(((l,p) for l,p in (value.src,value.src[::-1]) if acc_load(l) and p.op is Ops.MUL),None)
-  if pair is None or set(pair[1].src) != set(loads) or not acc_load(output.src[1]): return None
+  if pair is None or not acc_load(output.src[1]): return None
+  if all(l.dtype == dtypes.float32 for l in loads) and set(pair[1].src) == set(loads): input_itemsize = 4
+  elif all(l.dtype == dtypes.bfloat16 for l in loads) and all(
+      p.op is Ops.CAST and p.dtype == dtypes.float32 and len(p.src) == 1 for p in pair[1].src) and set(p.src[0] for p in pair[1].src) == set(loads):
+    input_itemsize = 2
+  else: return None
   read = pair[0]
   if [u for u in uops if u.op is Ops.LOAD and u.src[0].addrspace == AddrSpace.REG] != [read,output.src[1]]: return None
   if any(len(l.src) != 1 or l.src[0].op is not Ops.INDEX or l.src[0].src[0] not in params for l in loads): return None
   if output.src[0].op is not Ops.INDEX or (c:=output.src[0].src[0]) not in params: return None
+  if c.dtype != dtypes.float32: return None
   if c in (l.src[0].src[0] for l in loads): return None
   # Check the lexical loop structure, including accumulator reset and final store.
   stack, outers = [], []
@@ -119,15 +133,76 @@ def match_gemm(uops:list[UOp]):
         if (nr is not None and ass[nr]) or (mr is not None and bs[mr]): continue
         meta = {'gemm':{'shape':[m,n,k], 'roles':[params.index(p) for p in (a,b,c)],
                         'strides':[[ass.get(mr,0),ass[red]],[bs[red],bs.get(nr,0)]], 'bases':[abase,bbase]},
-                'params':[{'buffer_size':p.max_numel()*4,'scalar':False,'write':p is c} for p in params],
-                'size':gemm_layout((m,n,k))[-1], 'batch':MAX_GEMM_BATCH}
+                'params':[{'buffer_size':p.max_numel()*p.dtype.itemsize,'scalar':False,'write':p is c} for p in params],
+                'size':gemm_layout((m,n,k),input_itemsize)[-1], 'batch':MAX_GEMM_BATCH}
+        if input_itemsize == 2: meta['gemm']['input_dtype'] = 'bfloat16'
         if len(reds) > 1: meta['gemm']['k_axes'] = [[bounds[r],ass[r],bs[r]] for r in reds]
         validate_gemm(meta)
         return meta
   except (NotImplementedError,ValueError): return None
   return None
 
-def render_gemm(meta) -> str:
+def bf16_native_guard_source(tn:int, tk:int) -> str:
+  # BF16 exponent fields64..190 give unbiased exponents -63..63. Every
+  # product therefore has an exact, finite, NORMAL float32 representation.
+  # Native multiply flushes subnormal products and may change zero signs.
+  return f'''static inline int tg_bf16_native_ok(const unsigned short *a, const unsigned short *b, const unsigned int *header) {{
+  if (header[1] != 32) return 0;
+  for (unsigned int m=0; m<header[0]; m++)
+    for (unsigned int k=0; k<header[2]; k++) {{
+      unsigned int magnitude = a[m*{tk}+k]&0x7fffu;
+      if (magnitude < 0x2000u || magnitude > 0x5f7fu) return 0;
+    }}
+  for (unsigned int k=0; k<header[2]; k++)
+    for (unsigned int n=0; n<header[1]; n++) {{
+      unsigned int magnitude = b[k*{tn}+n]&0x7fffu;
+      if (magnitude < 0x2000u || magnitude > 0x5f7fu) return 0;
+    }}
+  return 1;
+}}
+'''
+
+def render_bf16_gemm(meta, native:bool) -> str:
+  tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'],2)
+  scalar = f'''for (unsigned int k=0; k<header[2]; k++)
+    for (unsigned int m=0; m<header[0]; m++)
+      for (unsigned int n=0; n<header[1]; n++)
+        accumulator[m*{tn}+n] += tg_bf16(a[m*{tk}+k])*tg_bf16(b[k*{tn}+n]);'''
+  # Guard every active operand before using native products. Scalar fallback
+  # retains exceptional-value behavior and avoids partial-column vector reads.
+  vector = f'''if (tg_bf16_native_ok(a,b,header)) {{
+    for (unsigned int k=0; k<header[2]; k++) {{
+      v32bfloat16 bv = *(const v32bfloat16*)(b+k*{tn});
+      for (unsigned int m=0; m<header[0]; m++) {{
+        v32bfloat16 av = (v32bfloat16)broadcast_to_v32int16((short)a[m*{tk}+k]);
+        v32accfloat product = mul_elem_32(av,bv);
+        v32accfloat previous = (v32accfloat)*(const v32float*)(accumulator+m*{tn});
+        *(v32float*)(accumulator+m*{tn}) = (v32float)add(previous,product);
+      }}
+    }}
+  }} else {{
+    {scalar}
+  }}'''
+  native = native and tn == 32
+  source = ('#include <aie2pintrin.h>\n'+bf16_native_guard_source(tn,tk) if native else '')+f'''static inline float tg_bf16(unsigned short bits) {{
+  union {{ unsigned int u; float f; }} value = {{(unsigned int)bits<<16}};
+  return value.f;
+}}
+static float accumulator[{tm*tn}] __attribute__((aligned(64)));
+extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
+  const unsigned int *header = (const unsigned int*)in;
+  const unsigned short *a = (const unsigned short*)(in+{aoff}), *b = (const unsigned short*)(in+{boff});
+  if (header[3]) for (int i=0; i<{tm*tn}; i++) accumulator[i]=0.0f;
+  {vector if native else scalar}
+  for (unsigned int i=0; i<{size}; i++) out[i]=0;
+  for (unsigned int m=0; m<header[0]; m++)
+    for (unsigned int n=0; n<header[1]; n++) ((float*)out)[m*{tn}+n]=accumulator[m*{tn}+n];
+}}
+'''
+  return json.dumps({**meta,'source':source},sort_keys=True)
+
+def render_gemm(meta, native_bf16:bool=True) -> str:
+  if gemm_input_itemsize(meta['gemm']) == 2: return render_bf16_gemm(meta,native_bf16)
   tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'])
   # Partial sums live on the NPU across submissions. Each output tile starts
   # with reset=1, including JIT replay and re-entry after context replacement.

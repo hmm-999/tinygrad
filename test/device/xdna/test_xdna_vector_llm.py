@@ -30,7 +30,7 @@ class TestXDNAVectorLLM(unittest.TestCase):
         gemm = XDNAProgram({'gemm':{}},signature=marker)
         self.assertEqual((gemm.pdi,gemm.instructions),(b'vector-pdi',b'\x01\x00\x00\x00'))
         self.assertIs(gemm.signature,marker)
-        for meta in ({'gather':{}},{'window':{}},{}):
+        for meta in ({'gather':{}},{'window':{}},{'gemm':{'input_dtype':'bfloat16'}},{}):
           program = XDNAProgram(meta,signature=marker)
           self.assertEqual((program.pdi,program.instructions),(b'original-pdi',b'original-instructions'))
           self.assertIs(program.signature,marker)
