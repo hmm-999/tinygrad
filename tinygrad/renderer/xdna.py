@@ -1,0 +1,247 @@
+from __future__ import annotations
+import hashlib, json, os, pathlib, struct, subprocess, tempfile
+from tinygrad.dtype import AddrSpace, dtypes
+from tinygrad.helpers import Target, round_up
+from tinygrad.renderer import Compiler, CompileError
+from tinygrad.renderer.cstyle import ClangRenderer
+from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
+
+# Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
+MAX_PACKET_BYTES = 16384
+
+def affine_stride(idx:UOp, r:UOp) -> int:
+  if idx is r: return 1
+  # Nested ranges carry AFTER dependencies on outer loops for scheduling. Their
+  # values remain independent when their bounds are constant.
+  if idx.op is Ops.RANGE and idx.src[0].vmin == idx.src[0].vmax: return 0
+  if idx.op is Ops.AFTER: return affine_stride(idx.src[0], r)
+  if r not in idx.backward_slice: return 0
+  if idx.op in (Ops.ADD, Ops.SUB):
+    return affine_stride(idx.src[0], r) + (1 if idx.op is Ops.ADD else -1)*affine_stride(idx.src[1], r)
+  if idx.op is Ops.NEG: return -affine_stride(idx.src[0], r)
+  if idx.op is Ops.CAST and idx.dtype.min <= idx.src[0].vmin <= idx.src[0].vmax <= idx.dtype.max:
+    return affine_stride(idx.src[0], r)
+  if idx.op is Ops.MUL:
+    for a,b in (idx.src, idx.src[::-1]):
+      if b.vmin == b.vmax: return affine_stride(a, r)*int(b.vmin)
+  if idx.op is Ops.SHL and idx.src[1].vmin == idx.src[1].vmax:
+    return affine_stride(idx.src[0], r)*(1 << int(idx.src[1].vmin))
+  raise NotImplementedError("XDNA tiling requires affine indices")
+
+def affine_tiles(uops:list[UOp]) -> tuple[UOp, int, int, dict[UOp, tuple[int, int, int]]]:
+  """Bound argument windows for independent outer-loop iterations. Units are bytes.
+
+  A contiguous envelope may include unused elements; copying those in preserves
+  masked stores. Reject non-affine accesses and loop-carried state rather than
+  guessing that a reduction can be split.
+  """
+  fail = "XDNA kernel needs DMA tiling beyond the supported independent affine outer loop"
+  if not (ranges:=[u for u in uops if u.op is Ops.RANGE]): raise NotImplementedError(fail)
+  r = ranges[0]
+  if r.dtype != dtypes.int32 or r.src[0].vmin != r.src[0].vmax: raise NotImplementedError(fail)
+  trips = int(r.src[0].vmax)
+  if not 0 < trips < 2**31: raise NotImplementedError(fail)
+  active, entered, depth = False, False, 0
+  outer_buffers:set[UOp] = set()
+  initialized:set[UOp] = set()
+  for u in uops:
+    if u.op is Ops.CALL: raise NotImplementedError(fail)
+    if u.op is Ops.INDEX and u.addrspace == AddrSpace.GLOBAL and u.src[0].op is not Ops.PARAM: raise NotImplementedError(fail)
+    if u.op in (Ops.RANGE, Ops.IF): depth += 1
+    if u.op in (Ops.END, Ops.ENDIF): depth -= 1
+    if u is r: active, entered = True, True
+    if u.op is Ops.END and r in u.src[1:]: active = False
+    if u.op is Ops.BACKEDGE: raise NotImplementedError(fail)
+    if u.op is Ops.BUFFER and not entered: outer_buffers.add(u)
+    if u.op in (Ops.LOAD, Ops.STORE) and (buf:=u.src[0].buf_uop) in outer_buffers:
+      # A scalar accumulator declared outside the loop is safe only when every
+      # iteration initializes it unconditionally before any read. Its update
+      # may then occur inside a nested reduction loop.
+      if (u.op is Ops.STORE and active and depth == 1 and buf.max_numel() == 1 and u.src[0].dtype == buf.dtype and
+          u.src[0].op is Ops.INDEX and u.src[0].src[1].vmin == u.src[0].src[1].vmax == 0): initialized.add(buf)
+      if buf not in initialized: raise NotImplementedError(fail)
+    if u.op is Ops.STORE and not active: raise NotImplementedError(fail)
+    if entered and not active and u.op in (Ops.RANGE, Ops.IF): raise NotImplementedError(fail)
+  windows = {}
+  for p in (u for u in uops if u.op is Ops.PARAM):
+    full = p.max_numel()*p.dtype.itemsize
+    accesses = [u for u in uops if u.op is Ops.INDEX and u.src[0] is p]
+    if p.addrspace == AddrSpace.ALU or not accesses:
+      windows[p] = (0, 0, full)
+      continue
+    bounds = []
+    for a in accesses:
+      idx = a.src[1]
+      stride = affine_stride(idx, r)
+      if stride < 0: raise NotImplementedError(fail)
+      at_zero = idx.substitute({r:r.const_like(0)}).simplify()
+      bounds.append((stride, int(at_zero.vmin), int(at_zero.vmax)+a.max_numel()))
+    if len({b[0] for b in bounds}) != 1: raise NotImplementedError(fail)
+    stride, base, end = bounds[0][0], min(b[1] for b in bounds), max(b[2] for b in bounds)
+    windows[p] = (base*p.dtype.itemsize, stride*p.dtype.itemsize, (end-base)*p.dtype.itemsize)
+  def packet_size(count): return 64 + sum(round_up(span+stride*(count-1), 64) for _,stride,span in windows.values())
+  if packet_size(1) > MAX_PACKET_BYTES: raise NotImplementedError(fail)
+  lo, hi = 1, trips
+  while lo < hi:
+    mid = (lo+hi+1)//2
+    if packet_size(mid) <= MAX_PACKET_BYTES: lo = mid
+    else: hi = mid-1
+  return r, trips, lo, windows
+
+def tile_program(size:int) -> str:
+  if not 0 < size <= MAX_PACKET_BYTES or size % 64: raise ValueError("invalid XDNA packet size")
+  ty = f'memref<{size}xi8>'
+  return f'''module {{
+  aie.device(npu2_1col) {{
+    %shim = aie.tile(0, 0)
+    %tile = aie.tile(0, 2)
+    aie.objectfifo @input(%shim, {{%tile}}, 1 : i32) : !aie.objectfifo<{ty}>
+    aie.objectfifo @output(%tile, {{%shim}}, 1 : i32) : !aie.objectfifo<{ty}>
+    func.func private @tinygrad_kernel({ty}, {ty}) attributes {{link_with = "kernel.o"}}
+    aie.core(%tile) {{
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %end = arith.constant 9223372036854775807 : index
+      scf.for %iteration = %c0 to %end step %c1 {{
+        %in = aie.objectfifo.acquire @input(Consume, 1) : {ty}
+        %out = aie.objectfifo.acquire @output(Produce, 1) : {ty}
+        func.call @tinygrad_kernel(%in, %out) : ({ty}, {ty}) -> ()
+        aie.objectfifo.release @input(Consume, 1)
+        aie.objectfifo.release @output(Produce, 1)
+      }}
+      aie.end
+    }} {{stack_size = 8192 : i32}}
+    aie.runtime_sequence(%in : {ty}, %out : {ty}) {{
+      %c0 = arith.constant 0 : i64
+      %c1 = arith.constant 1 : i64
+      %size = arith.constant {size} : i64
+      aiex.npu.dma_memcpy_nd(%out[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%size][%c0,%c0,%c0,%c1])
+        {{metadata = @output, id = 1 : i64}} : {ty}
+      aiex.npu.dma_memcpy_nd(%in[%c0,%c0,%c0,%c0][%c1,%c1,%c1,%size][%c0,%c0,%c0,%c1])
+        {{metadata = @input, id = 0 : i64, issue_token = true}} : {ty}
+      aiex.npu.dma_wait {{symbol = @output}}
+    }}
+  }}
+}}'''
+
+class XDNACompiler(Compiler):
+  def __init__(self):
+    self.peano, self.aiecc = os.environ.get('XDNA_PEANO', ''), os.environ.get('XDNA_AIECC', '')
+    if not self.peano or not self.aiecc: raise RuntimeError("XDNA compilation needs XDNA_PEANO and XDNA_AIECC; enter the Nix dev shell")
+    fingerprint = hashlib.sha256((self.peano+'\0'+self.aiecc).encode()).hexdigest()[:16]
+    super().__init__(f'compile_xdna_v6_{fingerprint}')
+
+  def compile(self, src:str) -> bytes:
+    spec = json.loads(src)
+    with tempfile.TemporaryDirectory(prefix='tinygrad-xdna-') as tmp:
+      root = pathlib.Path(tmp)
+      (root/'kernel.c').write_text(spec['source'])
+      (root/'design.mlir').write_text(tile_program(spec['size']))
+      commands = [
+        [self.peano+'/bin/clang', '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin', '-fno-math-errno',
+         '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', 'kernel.c', '-o', 'kernel.o'],
+        [self.aiecc, 'design.mlir', '--peano='+self.peano, '--get-pdi', '--get-npu-insts', '--pdi-name=kernel.pdi',
+         '--npu-insts-name=insts.bin', '--output-dir='+tmp],
+      ]
+      for cmd in commands:
+        try: subprocess.run(cmd, cwd=tmp, check=True, capture_output=True, timeout=180)
+        except subprocess.CalledProcessError as e:
+          raise CompileError(f"XDNA {pathlib.Path(cmd[0]).name}:\n{e.stdout.decode(errors='replace')}\n{e.stderr.decode(errors='replace')}") from e
+        except subprocess.TimeoutExpired as e: raise CompileError(f"XDNA {pathlib.Path(cmd[0]).name} exceeded the 180s compile timeout") from e
+        if cmd is commands[0]:
+          # Reserve 1 KiB for the MLIR loop and compiler support routines. Summing
+          # all generated frames conservatively bounds our non-recursive C code.
+          frames = [line.split('\t') for line in (root/'kernel.su').read_text().splitlines()]
+          if any(f[-1] != 'static' for f in frames) or sum(int(f[-2]) for f in frames) > 7168:
+            raise CompileError("XDNA kernel exceeds the tile's 8 KiB stack reservation")
+      meta = json.dumps({k:v for k,v in spec.items() if k != 'source'}).encode()
+      pdi, insts = (root/'kernel.pdi').read_bytes(), (root/'insts.bin').read_bytes()
+      return b'XDNA\x01' + struct.pack('<III', len(meta), len(pdi), len(insts)) + meta + pdi + insts
+
+class XDNARenderer(ClangRenderer):
+  packed_args = False
+  supports_float4 = False
+  has_shared = False
+  buffer_suffix = ''
+  code_for_op = {**{k:v for k,v in ClangRenderer.code_for_op.items() if k is not Ops.SQRT}, Ops.TRUNC:lambda x,dtype:f'tg_truncf({x})'}
+  type_map = {**ClangRenderer.type_map, dtypes.int64:'long long', dtypes.uint64:'unsigned long long'}
+  string_rewrite = PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:
+    f"for (int {ctx[x]} = tg_start; {ctx[x]} < tg_end; {ctx[x]}++) {{" if ctx.tiling and x is ctx.tiling[0] else None)]) \
+    + ClangRenderer.string_rewrite
+
+  def __init__(self, target:Target): self.target, self.compiler = target, XDNACompiler()
+  def supported_dtypes(self): return {dtypes.bool, dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.uint16,
+                                     dtypes.int32, dtypes.uint32, dtypes.int64, dtypes.uint64, dtypes.float32}
+
+  def render_cast(self, u:UOp, val:str) -> str:
+    if u.dtype in (dtypes.int64, dtypes.uint64) and u.src[0].dtype == dtypes.float32:
+      if u.max_numel() == 1: return f'({self.render_type(u)})tg_ftoi64({val})'
+      return f'({self.render_type(u)}){{' + ','.join(f'tg_ftoi64(({val})[{i}])' for i in range(u.max_numel())) + '}'
+    return super().render_cast(u, val)
+
+  def render(self, uops:list[UOp]) -> str:
+    if any(u.dtype == dtypes.float64 for u in uops): raise NotImplementedError("XDNA float64 arithmetic is unsupported")
+    total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
+    self.tiling = affine_tiles(uops) if total > MAX_PACKET_BYTES else None
+    return super().render(uops)
+
+  def render_index(self, x:UOp, buf:UOp, idx:UOp):
+    if self.tiling and buf in self.tiling[3]:
+      base, stride, _ = self.tiling[3][buf]
+      return f'({self[buf]}+({self[idx]})-({base//buf.dtype.itemsize}+{stride//buf.dtype.itemsize}*tg_start))'
+    return super().render_index(x, buf, idx)
+
+  def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
+    source = super().render_kernel(function_name, kernel, bufs, uops, prefix)
+    if any(u.op is Ops.CAST and u.dtype in (dtypes.int64,dtypes.uint64) and u.src[0].dtype == dtypes.float32 for u in uops):
+      # The target's compiler-rt has integer arithmetic and integer-to-float
+      # conversions, but no __fix[uns]sfdi. Use the IEEE significand/exponent.
+      # As with C casts, only finite values representable by the result dtype
+      # have a specified numeric result; guard other inputs against shift UB.
+      source = '''static inline unsigned long long tg_ftoi64(float x) {
+  union { float f; unsigned int u; } v = {.f=x};
+  int exponent = (int)((v.u >> 23) & 255)-127;
+  if (exponent < 0 || exponent > 63) return 0;
+  unsigned long long significand = (v.u & 0x7fffffu) | 0x800000u;
+  unsigned long long magnitude = exponent >= 23 ? significand << (exponent-23) : significand >> (23-exponent);
+  return v.u >> 31 ? -magnitude : magnitude;
+}
+'''+source
+    # Peano has no scalar llvm.trunc.f32 lowering. Clear the fractional mantissa
+    # bits directly, preserving signed zero, infinities and NaNs.
+    if any(u.op is Ops.TRUNC for u in uops):
+      source = '''static inline float tg_truncf(float x) {
+  union { float f; unsigned int u; } v = {.f=x};
+  unsigned int exponent = (v.u >> 23) & 255;
+  if (exponent < 127) v.u &= 0x80000000u;
+  else if (exponent < 150) v.u &= ~((1u << (150-exponent))-1u);
+  return v.f;
+}
+'''+source
+    offset, params, call_args = (64 if self.tiling else 0), [], []
+    for _, (param, mutable) in bufs:
+      scalar = param.addrspace == AddrSpace.ALU
+      size = param.dtype.itemsize if scalar else param.max_numel()*param.dtype.itemsize
+      if not isinstance(size, int): raise NotImplementedError("XDNA requires bounded buffer sizes")
+      full_size, base, stride = size, 0, 0
+      if self.tiling:
+        base, stride, span = self.tiling[3][param]
+        size = span+stride*(self.tiling[2]-1)
+      offset = round_up(offset, 64)
+      params.append({'offset':offset, 'size':size, 'scalar':scalar, 'write':mutable and not scalar,
+                     'buffer_size':full_size, 'base':base, 'stride':stride})
+      cast = f'({self.render_dtype(param.dtype)}*)(out+{offset})'
+      call_args.append(f'*({cast})' if scalar else cast)
+      offset += size
+    size = max(64, round_up(offset, 64))
+    if size > MAX_PACKET_BYTES:
+      raise NotImplementedError(f"XDNA kernel exceeds the {MAX_PACKET_BYTES} byte packet limit")
+    if self.tiling: source = 'static int tg_start, tg_end;\n'+source
+    setup = 'tg_start = ((const int*)in)[0]; tg_end = ((const int*)in)[1];' if self.tiling else ''
+    source += f'''\nvoid tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
+  {setup}
+  for (unsigned int i=0; i<{size}; i++) out[i]=in[i];
+  {function_name}({', '.join(call_args)});
+}}\n'''
+    return json.dumps({'source':source, 'size':size, 'params':params,
+                       'tiles':list(self.tiling[1:3]) if self.tiling else [1, 1], 'tiled':self.tiling is not None}, sort_keys=True)

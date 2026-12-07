@@ -1,0 +1,121 @@
+from __future__ import annotations
+import ctypes, json, os, pathlib, struct, time
+from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
+from tinygrad.dtype import AddrSpace
+from tinygrad.helpers import prod, unwrap
+from tinygrad.renderer import TinyELF
+from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
+from tinygrad.runtime.support.xdna import XDNA
+from tinygrad.uop.ops import to_max_shape
+
+def unpack_kernel(lib:bytes):
+  if len(lib) < 17 or lib[:5] != b'XDNA\x01': raise ValueError("invalid XDNA executable")
+  nm, np, ni = struct.unpack_from('<III', lib, 5)
+  if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
+  meta = json.loads(lib[17:17+nm])
+  if not isinstance(meta, dict) or set(meta) != {'size', 'params', 'tiles', 'tiled'}: raise ValueError("invalid XDNA metadata")
+  if type(meta['size']) is not int or not 0 < meta['size'] <= MAX_PACKET_BYTES or meta['size']%64: raise ValueError("invalid packet size")
+  if (type(meta['tiled']) is not bool or not isinstance(meta['tiles'], list) or len(meta['tiles']) != 2 or
+      any(type(x) is not int or not 0 < x < 2**31 for x in meta['tiles']) or meta['tiles'][1] > meta['tiles'][0] or
+      (not meta['tiled'] and meta['tiles'] != [1, 1])): raise ValueError("invalid XDNA tile bounds")
+  if not isinstance(meta['params'], list) or not meta['params']: raise ValueError("missing XDNA parameters")
+  end = 64 if meta['tiled'] else 0
+  for p in meta['params']:
+    if not isinstance(p, dict) or set(p) != {'offset', 'size', 'scalar', 'write', 'buffer_size', 'base', 'stride'}:
+      raise ValueError("invalid XDNA parameter metadata")
+    if any(type(p[k]) is not int for k in ('offset', 'size', 'buffer_size', 'base', 'stride')): raise ValueError("invalid argument integer")
+    if (p['size'] <= 0 or p['offset'] < end or p['offset']%64 or p['offset']+p['size'] > meta['size'] or
+        p['buffer_size'] <= 0 or p['stride'] < 0): raise ValueError("invalid argument bounds")
+    if type(p['scalar']) is not bool or type(p['write']) is not bool or (p['scalar'] and p['write']): raise ValueError("invalid argument flags")
+    if p['scalar'] and (p['size'] != p['buffer_size'] or p['base'] or p['stride']): raise ValueError("invalid scalar storage")
+    if not meta['tiled'] and (p['base'] or p['stride'] or p['buffer_size'] != p['size']): raise ValueError("invalid untiled argument")
+    end = p['offset']+p['size']
+  return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
+
+class XDNAProgram(Program['XDNADevice']):
+  def __init__(self, dev:XDNADevice, obj:TinyELF, links=None):
+    if links: raise NotImplementedError("XDNA external kernel linking is not supported")
+    self.dev, self.signature = dev, obj.signature
+    self.meta, self.pdi, self.instructions = unpack_kernel(obj.lib)
+    if len(self.signature) != len(self.meta['params']): raise ValueError("XDNA signature mismatch")
+    for (_, space, dtype, shape), p in zip(self.signature, self.meta['params']):
+      if (space == AddrSpace.ALU) != p['scalar'] or prod(to_max_shape(shape))*dtype.itemsize != p['buffer_size']:
+        raise ValueError("XDNA argument storage does not match its signature")
+
+  def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
+    if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA currently uses a single tile per kernel")
+    if len(args) != len(self.signature): raise ValueError("XDNA argument count mismatch")
+    self.dev.raw.check_open()
+    with self.dev.raw.lock:
+      self.dev.raw.load(self.pdi, self.instructions)
+      inp, out = self.dev.packet_in, self.dev.packet_out
+      trips, chunk = self.meta['tiles']
+      params = self.meta['params']
+      # Staged copies cannot preserve dependencies between aliased parameter views.
+      for i, (a, p) in enumerate(zip(args, params)):
+        if p['scalar']: continue
+        for b, q in zip(args[i+1:], params[i+1:]):
+          if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
+            raise ValueError("XDNA overlapping writable parameter views are unsupported")
+      elapsed = 0.0
+      for tile_start in range(0, trips, chunk):
+        packet = bytearray(self.meta['size'])
+        if self.meta['tiled']: struct.pack_into('<ii', packet, 0, tile_start, min(tile_start+chunk, trips))
+        transfers = []
+        for arg, (_, space, dtype, _), p in zip(args, self.signature, params):
+          if (space == AddrSpace.ALU) != p['scalar']: raise ValueError("XDNA argument type mismatch")
+          if p['scalar']: struct.pack_into('<'+unwrap(dtype.fmt), packet, p['offset'], arg)
+          else:
+            begin = p['base']+p['stride']*tile_start
+            lo, hi = max(0, begin), min(p['buffer_size'], begin+p['size'])
+            if hi <= lo: continue
+            offset, size = p['offset']+lo-begin, hi-lo
+            packet[offset:offset+size] = ctypes.string_at(arg+lo, size)
+            if p['write']: transfers.append((arg+lo, offset, size))
+        inp.write(packet)
+        # Poison output so a stale or missing DMA write fails numeric validation.
+        out.write(b'\xa5'*len(packet))
+        start = time.perf_counter()
+        self.dev.raw.run([inp, out], timeout_ms=10000 if timeout is None else timeout)
+        elapsed += time.perf_counter()-start
+        result = out.read(len(packet))
+        for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
+      return elapsed if wait else None
+
+class XDNAAllocator(HostAllocator):
+  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    self.dev.raw.check_open()
+    if options.external_ptr is not None: return super()._alloc(size, options)
+    with self.dev.raw.lock:
+      bo = self.dev.raw.alloc(size)
+      assert bo.mapping is not None
+      address = ctypes.addressof(ctypes.c_char.from_buffer(bo.mapping))
+      return BufferStorage(address, bo, MMIOInterface(address, size, fmt='B'))
+
+  def _free(self, storage:BufferStorage, options:BufferSpec):
+    if self.dev.raw.pid != os.getpid(): return
+    if storage.meta is not None:
+      with self.dev.raw.lock: storage.meta.close()
+
+class XDNADevice(Compiled):
+  renderers = [XDNARenderer]
+  def __init__(self, device:str):
+    ordinal = int(device.split(':')[1]) if ':' in device else 0
+    self.raw = XDNA(f'/dev/accel/accel{ordinal}')
+    try:
+      pci = pathlib.Path(f'/sys/class/accel/accel{ordinal}/device')
+      if int((pci/'vendor').read_text(), 0) != 0x1022 or int((pci/'device').read_text(), 0) != 0x17f0:
+        raise RuntimeError("XDNA currently targets AMD PCI device 1022:17f0 (XDNA2/AIE2P)")
+      if (pci/'device_type').read_text().strip() != '0': raise RuntimeError("XDNA requires the amdxdna KMQ submission interface")
+      if self.raw.metadata.cols != 8 or self.raw.metadata.core.row_count != 4:
+        raise RuntimeError("this XDNA backend currently targets the 8-column XDNA2 array")
+      self.packet_in, self.packet_out = self.raw.alloc(MAX_PACKET_BYTES), self.raw.alloc(MAX_PACKET_BYTES)
+      super().__init__(device, XDNAAllocator(self), XDNAProgram, arch='aie2p')
+    except BaseException:
+      self.raw.close()
+      raise
+
+  def finalize(self):
+    if self.raw.fd < 0 or self.raw.pid != os.getpid(): return
+    try: super().finalize()
+    finally: self.raw.close()

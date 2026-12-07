@@ -1,0 +1,222 @@
+import ctypes as ct, errno, json, os, pathlib, shutil, struct, subprocess, tempfile, threading, unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from tinygrad.dtype import dtypes, AddrSpace
+from tinygrad.renderer.xdna import affine_stride, affine_tiles, tile_program
+from tinygrad.runtime.ops_xdna import unpack_kernel
+from tinygrad.runtime.support import xdna as x
+from tinygrad.uop.ops import UOp, Ops
+
+class TestXDNAABI(unittest.TestCase):
+  @unittest.skipUnless(os.getenv('XDNA_UAPI_INCLUDE') and shutil.which('cc'), 'requires Nix-pinned Linux headers and C compiler')
+  def test_layouts_against_c_header(self):
+    names = {x.QoS:'amdxdna_qos_info', x.CreateContext:'amdxdna_drm_create_hwctx', x.Handle:'amdxdna_drm_destroy_hwctx',
+             x.ConfigContext:'amdxdna_drm_config_hwctx', x.CreateBO:'amdxdna_drm_create_bo', x.BOInfo:'amdxdna_drm_get_bo_info',
+             x.SyncBO:'amdxdna_drm_sync_bo', x.ExecCmd:'amdxdna_drm_exec_cmd', x.GetInfo:'amdxdna_drm_get_info',
+             x.Version:'amdxdna_drm_query_aie_version', x.TileMetadata:'amdxdna_drm_query_aie_tile_metadata',
+             x.Metadata:'amdxdna_drm_query_aie_metadata', x.Clock:'amdxdna_drm_query_clock', x.Clocks:'amdxdna_drm_query_clock_metadata',
+             x.Firmware:'amdxdna_drm_query_firmware_version', x.TimelineWait:'drm_syncobj_timeline_wait'}
+    checks = ['#include <stddef.h>', '#include <drm/amdxdna_accel.h>']
+    for cls, name in names.items():
+      checks.append(f'_Static_assert(sizeof(struct {name}) == {ct.sizeof(cls)}, "sizeof {name}");')
+      checks.append(f'_Static_assert(_Alignof(struct {name}) == {ct.alignment(cls)}, "alignof {name}");')
+      for field, _ in cls._fields_:
+        checks.append(f'_Static_assert(offsetof(struct {name}, {field}) == {getattr(cls,field).offset}, "{name}.{field}");')
+    calls = [(0x40,x.CreateContext,'AMDXDNA_CREATE_HWCTX',3), (0x41,x.Handle,'AMDXDNA_DESTROY_HWCTX',3),
+             (0x42,x.ConfigContext,'AMDXDNA_CONFIG_HWCTX',3), (0x43,x.CreateBO,'AMDXDNA_CREATE_BO',3),
+             (0x44,x.BOInfo,'AMDXDNA_GET_BO_INFO',3), (0x45,x.SyncBO,'AMDXDNA_SYNC_BO',3),
+             (0x46,x.ExecCmd,'AMDXDNA_EXEC_CMD',3), (0x47,x.GetInfo,'AMDXDNA_GET_INFO',3),
+             (0x09,x.Handle,'GEM_CLOSE',1), (0xc0,x.Handle,'SYNCOBJ_DESTROY',3), (0xca,x.TimelineWait,'SYNCOBJ_TIMELINE_WAIT',3)]
+    for nr,cls,name,direction in calls:
+      checks.append(f'_Static_assert(DRM_IOCTL_{name} == {x.ioctl_number(nr,cls,direction)}UL, "ioctl {name}");')
+    with tempfile.TemporaryDirectory() as tmp:
+      src = pathlib.Path(tmp)/'abi.c'
+      src.write_text('\n'.join(checks))
+      result = subprocess.run(['cc', '-std=c11', '-Werror', '-I'+os.environ['XDNA_UAPI_INCLUDE'], '-c', str(src), '-o', tmp+'/abi.o'],
+                              capture_output=True, text=True)
+      self.assertEqual(result.returncode, 0, result.stderr)
+
+  def test_command_packet(self):
+    packet = x.start_cu_packet(0x123456789000, 97, [0x4000001000, 0x4000002000])
+    header, mask, opcode, addr, words, a, b = struct.unpack('<IIQQIQQ', packet)
+    self.assertEqual((header&15, (header>>12)&0x7ff, header>>28, mask), (1, 10, 3, 1))
+    self.assertEqual((opcode,addr,words,a,b), (3,0x123456789000,97,0x4000001000,0x4000002000))
+    for address,words in [(-1,4), (2**64,4), (0,0), (0,2**32)]:
+      with self.assertRaises(ValueError): x.start_cu_packet(address,words,[])
+
+  def test_heap_alignment_and_mapping(self):
+    size = 65536
+    with tempfile.TemporaryFile() as f:
+      f.truncate(size)
+      mapping, offset = x.map_heap(f.fileno(), size, 0)
+      try:
+        self.assertEqual((ct.addressof(ct.c_char.from_buffer(mapping))+offset)%size, 0)
+        self.assertTrue(0 <= offset <= len(mapping)-size)
+        mapping[offset:offset+4] = b'XDNA'
+        mapping[offset+size-4:offset+size] = b'tail'
+        self.assertEqual(os.pread(f.fileno(),4,0), b'XDNA')
+        self.assertEqual(os.pread(f.fileno(),4,size-4), b'tail')
+      finally: mapping.close()
+
+  def test_allocation_failure_closes_handle(self):
+    device = SimpleNamespace(fd=123, pid=os.getpid(), buffers=[], heap=None, check_open=Mock(), lock=threading.RLock())
+    def call(fd,nr,arg,direction=3):
+      if nr == 0x43: return x.CreateBO(handle=42)
+      if nr == 0x44: raise OSError(errno.EIO, 'get info failed')
+      return arg
+    with patch.object(x,'ioctl',side_effect=call) as ioctl:
+      with self.assertRaises(OSError): x.XDNABuffer(device,4096,x.SHMEM)
+    self.assertEqual(ioctl.call_args.args[1], 0x09)
+    self.assertEqual(ioctl.call_args.args[2].handle, 42)
+    self.assertEqual(device.buffers, [])
+
+  def test_close_attempts_all_resources(self):
+    dev = x.XDNA.__new__(x.XDNA)
+    dev.lock = threading.RLock()
+    dev.fd, dev.pid = 123, os.getpid()
+    dev.buffers = [Mock(), Mock()]
+    dev.unload = Mock(side_effect=OSError(errno.EIO,'destroy failed'))
+    with patch.object(x.os,'close') as close:
+      with self.assertRaises(ExceptionGroup): dev.close()
+      close.assert_called_once_with(123)
+    for b in dev.buffers: b.close.assert_called_once()
+    self.assertEqual(dev.fd, -1)
+    dev.close()
+
+  def test_timeout_invalidates_context(self):
+    dev = x.XDNA.__new__(x.XDNA)
+    dev.lock = threading.RLock()
+    dev.fd, dev.pid, dev.loaded, dev.context, dev.syncobj = 123, os.getpid(), (b'pdi',b'inst',1), 1, 2
+    dev.instructions = SimpleNamespace(address=0x10000, handle=3)
+    dev.instruction_words, dev.command = 16, Mock(handle=4)
+    dev.unload = Mock()
+    with patch.object(x,'ioctl',side_effect=[x.ExecCmd(seq=5), OSError(errno.ETIME,'timeout')]):
+      with self.assertRaises(OSError): dev.run([])
+    dev.unload.assert_called_once()
+
+  def test_fork_guard(self):
+    dev = x.XDNA.__new__(x.XDNA)
+    dev.lock = threading.RLock()
+    dev.fd, dev.pid = 123, -1
+    with self.assertRaisesRegex(RuntimeError,'fork'): dev.alloc(4096)
+
+class TestXDNACompilerContract(unittest.TestCase):
+  @staticmethod
+  def executable(meta):
+    payload = json.dumps(meta).encode()
+    return b'XDNA\x01'+struct.pack('<III',len(payload),3,4)+payload+b'pdi'+bytes(4)
+
+  def test_container_rejects_bad_lengths_and_overlaps(self):
+    p = dict(offset=0,size=4,scalar=False,write=True,buffer_size=4,base=0,stride=0)
+    meta = dict(size=64,params=[p],tiles=[1,1],tiled=False)
+    valid = self.executable(meta)
+    self.assertEqual(unpack_kernel(valid)[1:], (b'pdi',bytes(4)))
+    for data in (valid[:-1], valid+b'\x00', b'NOT'+valid[3:]):
+      with self.assertRaises(ValueError): unpack_kernel(data)
+    for change in ({'offset':64}, {'size':65}, {'size':-1}, {'offset':True}, {'write':1}, {'scalar':True}, {'stride':1}):
+      with self.assertRaises(ValueError): unpack_kernel(self.executable({**meta,'params':[{**p,**change}]}))
+    with self.assertRaises(ValueError): unpack_kernel(self.executable({**meta,'params':[p,p]}))
+    with self.assertRaises(ValueError): unpack_kernel(self.executable({**meta,'tiles':[0,0]}))
+
+  def test_affine_chunk_bounds(self):
+    r = UOp.range(100003,0,dtype=dtypes.int32)
+    a, b = UOp.param(0,dtypes.float32,(100003,)), UOp.param(1,dtypes.float32,(100003,))
+    ai, bi = a.index(r), b.index(r)
+    store = ai.store(bi.load()+1)
+    _, trips, chunk, windows = affine_tiles([a,b,r,ai,bi,store,store.end(r)])
+    self.assertEqual(trips, 100003)
+    self.assertEqual(windows, {a:(0,4,4),b:(0,4,4)})
+    self.assertGreater(chunk, 1)
+    self.assertLessEqual(64+2*((chunk*4+63)//64*64), 16384)
+    self.assertNotEqual(trips%chunk, 0)
+    self.assertEqual(affine_stride(r*9+8,r),9)
+    with self.assertRaises(NotImplementedError): affine_stride(r*r,r)
+
+  def test_reduction_cannot_be_split_into_independent_chunks(self):
+    r = UOp.range(100000,0,dtype=dtypes.int32)
+    p = UOp.param(0,dtypes.float32,(1,))
+    s = p.index(0).store(1.)
+    with self.assertRaises(NotImplementedError): affine_tiles([p,r,UOp(Ops.END,src=(s,r)),s])
+
+  def test_nested_reduction_initializes_each_chunk(self):
+    r = UOp.range(2003,0,dtype=dtypes.int32)
+    k = UOp.range(9,1,dtype=dtypes.int32)
+    k = k.replace(src=(k.src[0].after(r),))
+    self.assertEqual(affine_stride(r*9+k,r), 9)
+    out, inp = UOp.param(0,dtypes.float32,(2003,)), UOp.param(1,dtypes.float32,(18027,))
+    acc = UOp.param(2,dtypes.float32,(1,),addrspace=AddrSpace.REG).replace(op=Ops.BUFFER)
+    init, load = acc.index(0).store(0.), acc.index(0).load()
+    idx = inp.index(r*9+k)
+    add = acc.index(0).store(load+idx.load())
+    store = out.index(r).store(acc.index(0).load())
+    prefix, suffix = [out,inp,acc,r], [k,idx,load,add,add.end(k),store,store.end(r)]
+    self.assertGreater(affine_tiles(prefix+[init]+suffix)[2], 1)
+    with self.assertRaises(NotImplementedError): affine_tiles(prefix+suffix)
+
+  def test_packet_capacity(self):
+    for size in (0,63,16448):
+      with self.assertRaises(ValueError): tile_program(size)
+    self.assertIn('stack_size = 8192', tile_program(64))
+
+@unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
+class TestXDNAHardware(unittest.TestCase):
+  # One test owns the hardware even with -n12. The cases compare against independent
+  # NumPy references; context switches and JIT replay use fresh input values.
+  def test_numeric_suite(self):
+    import numpy as np
+    from tinygrad import Tensor, TinyJit
+    rng = np.random.default_rng(42)
+    a, b = rng.normal(size=(7,9)).astype(np.float32), rng.normal(size=(9,5)).astype(np.float32)
+    def tensor(v, **kwargs): return Tensor(v,device='XDNA',**kwargs)
+    cases = [
+      ('pointwise',lambda:tensor(a)*2+1,a*2+1), ('sum',lambda:tensor(a).sum(1),a.sum(1)),
+      ('matmul',lambda:tensor(a)@tensor(b),a@b), ('transpose',lambda:tensor(a).T.contiguous(),a.T),
+      ('sqrt',lambda:tensor(a*a).sqrt(),np.abs(a)), ('exp',lambda:tensor(a).exp(),np.exp(a)),
+      ('softmax',lambda:tensor(a).softmax(),np.exp(a)/np.exp(a).sum(-1,keepdims=True)),
+      ('slice_pad',lambda:tensor(a)[:,1::2].pad(((1,2),(2,1))),np.pad(a[:,1::2],((1,2),(2,1)))),
+    ]
+    for name,fn,reference in cases:
+      with self.subTest(name=name): np.testing.assert_allclose(fn().numpy(),reference,rtol=2e-4,atol=2e-5)
+    big = rng.normal(size=100003).astype(np.float32)
+    np.testing.assert_allclose((tensor(big)*2+1).numpy(),big*2+1,rtol=1e-5,atol=2e-7)
+    rows = rng.normal(size=(2003,9)).astype(np.float32)
+    np.testing.assert_allclose(tensor(rows).sum(1).numpy(),rows.sum(1),rtol=2e-4,atol=2e-5)
+    for dt in (dtypes.int8,dtypes.uint8,dtypes.int16,dtypes.uint16,dtypes.int32,dtypes.uint32,dtypes.int64,dtypes.uint64,
+               dtypes.float16,dtypes.bfloat16):
+      with self.subTest(dtype=dt):
+        np.testing.assert_array_equal((tensor([1,2,3],dtype=dt)**2+3).float().numpy(),[4,7,12])
+    wide = np.array([2**40+3,-2**41+7,2**43-1],dtype=np.int64)
+    np.testing.assert_array_equal((tensor(wide)*13+5).numpy(),wide*13+5)
+    for dt in (dtypes.int32,dtypes.int64):
+      boundary = tensor([dt.max,dt.min,0],dtype=dt)
+      np.testing.assert_array_equal(((boundary+1)<boundary).numpy(),[True,False,False])
+    conversions = np.array([-2**40,2**40,16777215,-1.75,0.9,-0.9,0],dtype=np.float32)
+    np.testing.assert_array_equal(tensor(conversions).cast(dtypes.int64).numpy(),conversions.astype(np.int64))
+    unsigned = np.array([2**63,2**60,0.9],dtype=np.float32)
+    np.testing.assert_array_equal(tensor(unsigned).cast(dtypes.uint64).numpy(),unsigned.astype(np.uint64))
+    fractional = np.array([-np.inf,-2**24,-1.75,-0.9,-0.,0.,0.9,1.75,2**24,np.inf,np.nan],dtype=np.float32)
+    np.testing.assert_array_equal(tensor(fractional).trunc().numpy(),np.trunc(fractional))
+    # Fixed key/counter isolates the random kernel from per-device RNG state.
+    key, counter = [123,456], [7,0]
+    npu_random = Tensor.random_bits(tensor(key,dtype=dtypes.uint32),tensor(counter,dtype=dtypes.uint32),33).numpy()
+    cpu_random = Tensor.random_bits(Tensor(key,device='CPU',dtype=dtypes.uint32),Tensor(counter,device='CPU',dtype=dtypes.uint32),33).numpy()
+    np.testing.assert_array_equal(npu_random,cpu_random)
+    q, k, v = a, a+0.25, a-0.5
+    scores = q@k.T/3
+    attention = np.exp(scores-scores.max(-1,keepdims=True))
+    attention = attention/attention.sum(-1,keepdims=True)
+    np.testing.assert_allclose(tensor(q).scaled_dot_product_attention(tensor(k),tensor(v)).numpy(),attention@v,rtol=5e-4,atol=2e-5)
+    @TinyJit
+    def f(v): return (v*v+2).realize()
+    for i in range(5): np.testing.assert_allclose(f(tensor(a+i)).numpy(),(a+i)**2+2,rtol=1e-5)
+    v = tensor(a)
+    np.testing.assert_allclose((v*v).sum().gradient(v)[0].numpy(),2*a,rtol=1e-5)
+    v.assign(v+1).realize()
+    np.testing.assert_allclose(v.numpy(),a+1,rtol=1e-5)
+    # Run the same matrix shape after many unrelated kernels to check reconfiguration.
+    np.testing.assert_allclose((tensor(a+1)@tensor(b)).numpy(),(a+1)@b,rtol=2e-4,atol=2e-5)
+    maps = pathlib.Path('/proc/self/maps').read_text().lower()
+    self.assertNotIn('libxrt', maps)
+    self.assertNotIn('libhrx', maps)
+
+if __name__ == '__main__': unittest.main()

@@ -12,6 +12,7 @@ tinygrad supports various runtimes, enabling your code to scale across a wide ra
 | [CL](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_cl.py) | Accelerates computations using OpenCL on GPUs | - | OpenCL 2.0 compatible device |
 | [CPU](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_cpu.py) | Runs on CPU using the clang or llvm compiler | Clang JIT (default)<br>LLVM IR (`DEV=CPU:LLVM`) | `clang` compiler in system `PATH`<br>You can specify additional arch parameters via [the `DEV` variable](env_vars.md#dev-variable). See [CPU arch](#cpu-arch) for details. |
 | [WEBGPU](https://github.com/tinygrad/tinygrad/tree/master/tinygrad/runtime/ops_webgpu.py) | Runs on GPU using the Dawn WebGPU engine (used in Google Chrome) | - | Dawn library installed and discoverable. Binaries: [pydawn v0.3.0](https://github.com/wpmed92/pydawn/releases/tag/v0.3.0) |
+| [XDNA](developer/xdna.md) | Experimental AMD NPU backend using raw driver ioctls | Peano + MLIR-AIE (Nix flake) | Linux x86-64, XDNA2/AIE2P, `amdxdna` KMQ, access to `/dev/accel/accel0`. See the guide for current tiling limits. |
 
 
 ## Interoperability

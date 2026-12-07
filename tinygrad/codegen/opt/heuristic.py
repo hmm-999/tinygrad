@@ -46,6 +46,10 @@ def hand_coded_optimizations(k:Scheduler) -> Scheduler:
   # make a copy so it does not mutate the input
   k = k.copy()
 
+  # The scalar XDNA path has a small instruction memory. Keep loops rolled until
+  # its tiler can account for the code-size cost of upcasting transcendental ops.
+  if k.ren.target.device == "XDNA": return k
+
   # upcast float4 images, this must be early so we don't accidentally add locals before the upcast
   if IMAGE:
     for buf_index,buf in enumerate(k.bufs):
