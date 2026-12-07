@@ -3,7 +3,7 @@ import ctypes, json, os, pathlib, struct, time
 from typing import Literal
 from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
 from tinygrad.dtype import AddrSpace
-from tinygrad.helpers import ceildiv, prod, unwrap
+from tinygrad.helpers import ceildiv, prod, unwrap, getenv
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
@@ -254,7 +254,7 @@ class XDNADevice(Compiled):
   renderers = [XDNARenderer]
   def __init__(self, device:str):
     ordinal = int(device.split(':')[1]) if ':' in device else 0
-    self.raw = XDNA(f'/dev/accel/accel{ordinal}')
+    self.raw = XDNA(f'/dev/accel/accel{ordinal}', context_cache=getenv('XDNA_CONTEXT_CACHE', 2))
     try:
       pci = pathlib.Path(f'/sys/class/accel/accel{ordinal}/device')
       if int((pci/'vendor').read_text(), 0) != 0x1022 or int((pci/'device').read_text(), 0) != 0x17f0:

@@ -75,6 +75,7 @@ class TestXDNAABI(unittest.TestCase):
     dev = x.XDNA.__new__(x.XDNA)
     dev.lock = threading.RLock()
     dev.fd, dev.pid = 123, os.getpid()
+    dev.contexts = {}
     dev.buffers = [Mock(), Mock()]
     dev.unload = Mock(side_effect=OSError(errno.EIO,'destroy failed'))
     with patch.object(x.os,'close') as close:
@@ -87,9 +88,9 @@ class TestXDNAABI(unittest.TestCase):
   def test_timeout_invalidates_context(self):
     dev = x.XDNA.__new__(x.XDNA)
     dev.lock = threading.RLock()
-    dev.fd, dev.pid, dev.loaded, dev.context, dev.syncobj = 123, os.getpid(), (b'pdi',b'inst',1), 1, 2
-    dev.instructions = SimpleNamespace(address=0x10000, handle=3)
-    dev.instruction_words, dev.command = 16, Mock(handle=4)
+    dev.fd, dev.pid = 123, os.getpid()
+    dev.active = x.XDNAContext(handle=1, syncobj=2, instructions=SimpleNamespace(address=0x10000, handle=3),
+                               instruction_words=16, command=Mock(handle=4))
     dev.unload = Mock()
     with patch.object(x,'ioctl',side_effect=[x.ExecCmd(seq=5), OSError(errno.ETIME,'timeout')]):
       with self.assertRaises(OSError): dev.run([])
@@ -185,9 +186,42 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_context_cache(self):
+    from tinygrad.renderer.xdna import XDNACompiler
+    compiler = XDNACompiler()
+    kernels = []
+    for delta in (3, 17, 29):
+      source = ('void tinygrad_kernel(const unsigned char *in, unsigned char *out) {'
+                f'for (int i=0; i<16; i++) ((unsigned int *)out)[i] = ((const unsigned int *)in)[i]*2+{delta}; }}')
+      lib = compiler.compile_cached(json.dumps(dict(source=source,size=64)))
+      nm,npdi,_ = struct.unpack_from('<III',lib,5)
+      kernels.append((lib[17+nm:17+nm+npdi],lib[17+nm+npdi:],1))
+    with x.XDNA(context_cache=2) as dev:
+      inp,out = dev.alloc(4096),dev.alloc(4096)
+      saved = {}
+      # A/B/A hits, changed inputs, and repeated third-program eviction all use
+      # the same argument BOs. Canaries detect DMA beyond the configured packet.
+      for step,index in enumerate((0,1,0,2,0,1,2,1,0,1,0)):
+        key = kernels[index]
+        hit = key in dev.contexts
+        dev.load(*key)
+        if hit: self.assertIs(dev.active,saved[index])
+        elif index in saved: self.assertEqual(saved[index].handle,0)
+        saved[index] = dev.active
+        self.assertLessEqual(len(dev.contexts),2)
+        values = [step*19+i for i in range(16)]
+        packet = struct.pack('<16I',*values)+b'\x7b'*(4096-64)
+        inp.write(packet)
+        out.write(b'\xa5'*4096)
+        dev.run([inp,out])
+        self.assertEqual(out.read(64),struct.pack('<16I',*(v*2+(3,17,29)[index] for v in values)))
+        self.assertEqual(out.read(4096-64,64),b'\xa5'*(4096-64))
+        self.assertEqual(inp.read(4096),packet)
+
   # One test owns the hardware even with -n12. The cases compare against independent
   # NumPy references; context switches and JIT replay use fresh input values.
   def test_numeric_suite(self):
+    self.check_context_cache()
     import numpy as np
     from tinygrad import Tensor, TinyJit
     rng = np.random.default_rng(42)

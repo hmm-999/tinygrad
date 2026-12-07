@@ -21,6 +21,11 @@ existing `amdxdna` driver, and read/write access to `/dev/accel/accel0` are requ
 The backend checks the PCI identity, array shape, and KMQ submission interface.
 Other XDNA2 systems have not been validated.
 
+`XDNA_CONTEXT_CACHE` controls the number of retained hardware configurations
+(default 2, range 1–8). A value of 1 reproduces the previous single-context
+behavior. These contexts consume shared NPU resources while the device is open;
+the bound is a limit, not a reservation or a guarantee of available capacity.
+
 The flake pins MLIR-AIE 1.4.5 and a hash-checked Peano compiler build. These are
 **build tools**: they produce the device program, routing configuration, and DMA
 instructions. The runtime submits those artifacts directly to the driver.
@@ -126,11 +131,22 @@ a major optimization opportunity.
   BOs, the x86 `TO_DEVICE` flush path supplies writeback plus invalidation. Other
   failures propagate instead of being ignored.
 - **Lifetime:** dispatches finish before returning, device operations are
-  serialized, and failed or timed-out commands invalidate their context. Cleanup
+  serialized, and failed or timed-out commands invalidate all cached contexts. Cleanup
   runs after tinygrad's final synchronization. Host timeline storage uses ordinary
   Python-owned memory so mapped-buffer destruction can inspect it after driver
   teardown. Reusing an opened device after
   `fork` is rejected before acquiring an inherited lock.
+- **Configuration cache:** an LRU entry owns its hardware context, timeline sync
+  object, PDI, instructions, and command BO. The key includes the exact PDI and
+  instruction bytes plus the requested column count. New entries become usable
+  only after configuration succeeds. Eviction destroys the context before freeing
+  its PDI; recovery can require that PDI handle again. Ordinary argument BOs and
+  the client heap are shared between sequential dispatches.
+- **Resource pressure and cleanup:** only context-creation resource errors may
+  evict another idle entry and retry. Firmware can report exhaustion as `EINVAL`,
+  so this bounded retry also covers that status, but never configuration failures
+  or timeouts. If teardown fails, subsequent loads are rejected. Failure recovery
+  closes the fd before releasing buffers whose context could not be destroyed.
 
 For a raw query without creating a tinygrad device:
 
@@ -202,8 +218,11 @@ results are checked with tolerances against independent references.
   generated C casts.
 - Overlapping writable parameter views are rejected because independently
   staged copies cannot preserve arbitrary aliasing dependencies.
-- There is one live kernel context per device instance. Switching kernel
-  configurations recreates it. Dispatch timing includes host synchronization
+- There is a bounded cache of live kernel contexts per device instance. The driver
+  chooses placement and can time-share partitions; retaining a handle does not
+  promise a dedicated physical column. Program switches occur only between
+  complete calls, and every GEMM explicitly resets its initial accumulator.
+  Dispatch timing includes host synchronization
   and is not a device-cycle measurement. This implementation does not establish
   that the NPU is faster than the CPU or GPU for a workload.
 
@@ -384,6 +403,58 @@ interface or a long-context benchmark. Decode uses TinyJit with a symbolic cache
 position. The first decode executes normally, the second captures, and subsequent
 decodes replay the captured programs with updated inputs and positions.
 
+### Reusing hardware contexts
+
+The runtime retains two configurations by default, with an optional bound of up
+to eight. Repeating the same 17-token pretrained-model prompt with the same
+1,024-position float32 KV cache produced ` capital of Italy.` again:
+
+| Phase | Single context (`634aab8a5`) | Two entries |
+| --- | ---: | ---: |
+| Prefill, 17 input tokens | 221.78 s | 177.67 s |
+| First decode, position 17 | 69.32 s | 26.60 s |
+| JIT capture, position 18 | 69.18 s | 26.00 s |
+| JIT replay, position 19 | 68.57 s | 24.88 s |
+
+Mean decode time fell from **69.02 s to 25.83 s**, approximately **2.67× faster**.
+All 49,152 logits passed the unchanged float32 comparison at every step; greedy
+tokens and reported maximum errors matched the baseline. These are single-run
+NPU inference wall times with the same scope as the previous comparison. The
+remaining scalar compute and staging costs still prevent interactive chat.
+
+Warmed JIT microbenchmarks include staging, synchronization, and readback, and
+check the same NumPy references:
+
+| Workload | Single context (`634aab8a5`) | Two entries | Eight entries |
+| --- | ---: | ---: | ---: |
+| `[1,576] @ [576,1536]`, contiguous weights | 0.246 s | 0.104 s | 0.113 s |
+| `[16,576] @ [576,1536]`, transposed weights | 1.414 s | 1.228 s | 1.284 s |
+| `[1,576] @ [576,49152]`, transposed weights | 3.839 s | 3.676 s | 3.688 s |
+| One-query GQA, 1,009 populated KV positions | 0.840 s | 0.390 s | 0.379 s |
+
+These are single runs, not confidence intervals. Eight entries did not show a
+consistent advantage across these workloads, so two remains the default.
+The projection's two warmed loads were cache hits. Attention's six loads took
+about 7 ms with two entries and 0.08 ms with eight, compared with 447 ms before.
+Thus retaining contexts can improve misses as well as hits.
+
+The [driver resource solver](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_solver.c)
+drops its requested clock level when the last context is removed. The next
+creation raises it again for the current QoS. Under default power mode, the
+[unchanged-level shortcut](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_pci.c)
+avoids that transition when another context remains. NPU4 uses synchronous
+[SMU commands](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie_smu.c)
+with a 20 ms response polling interval. This is consistent with the measured
+miss improvement; it is not a measurement of each transition's cost or evidence
+of a full device power cycle.
+
+A CPU-only trace of the compiled SmolLM2 schedule found 666 program calls and
+16 distinct `(PDI, instructions, columns)` keys per decode. Simulated cold LRU
+miss counts were 576 with one or two entries, 486 with four, and 366 with eight.
+The trace executes no NPU math and measures reuse opportunities only. It does
+not include the driver's clock transitions, so hit rate alone would miss much
+of the observed benefit of retaining a second context.
+
 ### How larger cache windows work
 
 The original 16-position restriction came from staging geometry, not the driver's
@@ -445,6 +516,21 @@ direct strided DMA, vector/matrix instructions, and work across multiple tiles
 remain separate performance work. No FastFlowLM, XRT, or HRX library is linked into this
 runtime.
 
+This is compatible with a compiler backend. An XDNA overlay contains executable
+code for fixed compute processors plus stream-switch configuration; its control
+instructions arrange data movement. Compiling it does not synthesize new FPGA
+logic or require turning the NPU into a GPU. A more capable tinygrad compiler can
+generate fused programs distributed across tiles and submit them through the
+same raw driver interface. The current one-tile implementation is a starting
+point for that scheduling work.
+
+There are also different kinds of caching. The compiler's artifact cache avoids
+recompilation, the hardware-context cache avoids repeated setup, and the model's
+KV cache stores earlier attention keys and values. The first two reuse programs,
+not their results. FastFlowLM's generic decoder still streams weights from DDR
+for each layer invocation; its parallel tile layout, packed low-precision weights,
+and overlapped DMA are substantial differences from our scalar float32 path.
+
 The pinned Peano toolchain can compile an AIE2P vector prototype using
 `mul_elem_32_accuracy_safe` from `<aie2pintrin.h>` without a host runtime library.
 That multiply decomposes FP32 operands into BF16 components; it is not a promise
@@ -502,7 +588,7 @@ timeout does not establish correctness. Use the existing
    especially bfloat16 and quantized integer accumulation.
 3. Use strided DMA and double buffering to stream weights and activations while
    computing; reduce host packet copies.
-4. Retain reusable configurations and pipeline command submission while tracking
+4. Tune bounded configuration reuse and pipeline command submission while tracking
    buffer ownership through completion fences.
 5. Expand numerical coverage and measure end-to-end model performance, memory
    consumption, and power against CPU/GPU implementations on the same machine.
@@ -510,15 +596,17 @@ timeout does not establish correctness. Use the existing
 The existing raw driver layer can support that work; the largest remaining part
 is compiler scheduling and memory movement.
 
-Read-only review of the [Linux v7.3 context implementation](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_ctx.c)
-suggests a small cache of idle contexts on one fd can share ordinary argument BOs
-and the client heap. Each entry would still own its command/instruction/PDI BOs
-and completion timeline. The [PDI configuration path](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_message.c)
+The cache follows the [Linux v7.3 context implementation](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_ctx.c):
+idle contexts on one fd share ordinary argument BOs and the client heap, while
+each entry owns its command/instruction/PDI BOs and completion timeline.
+The [PDI configuration path](https://github.com/torvalds/linux/blob/v7.3/drivers/accel/amdxdna/aie2_message.c)
 re-resolves saved GEM handles during recovery, so PDI storage must outlive its
-context. Retained contexts also consume partition resources and QoS votes. A
-two-entry experiment should first validate alternating PDIs, placement, eviction,
-failure cleanup, and independent timelines. This has not been implemented or
-tested on hardware; the current runtime still retains only one active context.
+context. Retained contexts also consume partition resources and QoS votes. The
+hardware test alternates three distinct programs through two cache entries, using
+changed inputs and shared argument BOs, and checks both repeated eviction and DMA
+canaries. Unit tests inject lifecycle failures and check independent completion
+timelines. Physical placement and firmware preemption are chosen by the driver;
+these tests do not establish arbitrary SRAM retention across context switches.
 
 ## Primary references
 

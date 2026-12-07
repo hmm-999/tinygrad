@@ -5,6 +5,8 @@ the Nix-pinned C headers by test_xdna.py. Only x86-64 little-endian is supported
 """
 from __future__ import annotations
 import ctypes as ct, errno, fcntl, functools, mmap, os, platform, struct, threading, time
+from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import TypeVar
 
 U8, U16, U32, U64 = ct.c_uint8, ct.c_uint16, ct.c_uint32, ct.c_uint64
@@ -169,19 +171,31 @@ class XDNABuffer:
       if self.device.fd >= 0: ioctl(self.device.fd, 0x09, Handle(handle=handle), 1)
     if self in self.device.buffers: self.device.buffers.remove(self)
 
+@dataclass
+class XDNAContext:
+  handle:int = 0
+  syncobj:int = 0
+  buffers:list[XDNABuffer] = field(default_factory=list)
+  instructions:XDNABuffer|None = None
+  command:XDNABuffer|None = None
+  instruction_words:int = 0
+
 class XDNA:
-  """One serialized KMQ context. All dispatches complete before returning."""
-  def __init__(self, path:str='/dev/accel/accel0'):
+  """A bounded cache of KMQ contexts, with serialized, synchronous dispatch."""
+  def __init__(self, path:str='/dev/accel/accel0', context_cache:int=2):
     if platform.system() != 'Linux' or platform.machine() != 'x86_64': raise RuntimeError("XDNA currently requires Linux x86-64")
+    if type(context_cache) is not int or not 1 <= context_cache <= 8: raise ValueError("context cache capacity must be 1..8")
     self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
     self.pid = os.getpid()
     self.from_sync_supported:bool|None = None
     self.lock = threading.RLock()
     self.buffers:list[XDNABuffer] = []
     self.heap:XDNABuffer|None = None
-    self.context, self.syncobj = 0, 0
-    self.loaded:tuple[bytes, bytes, int]|None = None
-    self.kernel_buffers:list[XDNABuffer] = []
+    self.context_cache = context_cache
+    self.contexts:OrderedDict[tuple[bytes, bytes, int], XDNAContext] = OrderedDict()
+    self.active:XDNAContext|None = None
+    self.pending:XDNAContext|None = None
+    self.cleanup_failed = False
     try: self.metadata = self.query(1, Metadata)
     except BaseException:
       os.close(self.fd)
@@ -205,17 +219,40 @@ class XDNA:
     if self.fd < 0: raise RuntimeError("device is closed")
     if self.pid != os.getpid(): raise RuntimeError("an XDNA device cannot be reused after fork; open it in the child")
 
+  def _destroy_context(self, ctx:XDNAContext):
+    # The driver can resolve the PDI handle again after recovery/resume. Keep all
+    # BOs alive until the hardware context is successfully destroyed.
+    if ctx.handle:
+      ioctl(self.fd, 0x41, Handle(handle=ctx.handle))
+      ctx.handle = 0
+    if ctx.syncobj:
+      ioctl(self.fd, 0xc0, Handle(handle=ctx.syncobj))
+      ctx.syncobj = 0
+    while ctx.buffers:
+      ctx.buffers[-1].close()
+      ctx.buffers.pop()
+
+  def _evict(self, key:tuple[bytes, bytes, int]):
+    ctx = self.contexts[key]
+    if self.active is ctx: self.active = None
+    self._destroy_context(ctx)
+    del self.contexts[key]
+
   @serialized
   def unload(self):
-    self.loaded = None
-    if self.context:
-      ioctl(self.fd, 0x41, Handle(handle=self.context))
-      self.context = 0
-    if self.syncobj:
-      ioctl(self.fd, 0xc0, Handle(handle=self.syncobj))
-      self.syncobj = 0
-    for buf in reversed(self.kernel_buffers): buf.close()
-    self.kernel_buffers.clear()
+    self.active = None
+    errors = []
+    for key in list(self.contexts):
+      try: self._evict(key)
+      except Exception as e: errors.append(e)
+    if self.pending is not None:
+      try:
+        self._destroy_context(self.pending)
+        self.pending = None
+      except Exception as e: errors.append(e)
+    if errors:
+      self.cleanup_failed = True
+      raise ExceptionGroup("XDNA context cleanup failed", errors)
 
   def _unload_after_error(self, error:BaseException):
     try: self.unload()
@@ -228,31 +265,46 @@ class XDNA:
   @serialized
   def load(self, pdi:bytes, instructions:bytes, columns:int=1):
     self.check_open()
-    if not pdi or not instructions or len(instructions)%4: raise ValueError("nonempty PDI and word-aligned instructions required")
-    if not 0 < columns <= self.metadata.cols: raise ValueError("invalid column count")
+    if self.cleanup_failed: raise RuntimeError("XDNA context cleanup incomplete; close device")
+    if not isinstance(pdi, bytes) or not isinstance(instructions, bytes) or not pdi or not instructions or len(instructions)%4:
+      raise ValueError("nonempty PDI and word-aligned instruction bytes required")
+    if type(columns) is not int or not 0 < columns <= self.metadata.cols: raise ValueError("invalid column count")
     key = (pdi, instructions, columns)
-    if self.loaded == key: return
-    self.unload()
-    if self.heap is None: self.heap = self.alloc(64*1024*1024, DEV_HEAP)
+    if key in self.contexts:
+      self.active = self.contexts[key]
+      self.contexts.move_to_end(key)
+      return
     try:
+      if len(self.contexts) >= self.context_cache: self._evict(next(iter(self.contexts)))
+      if self.heap is None: self.heap = self.alloc(64*1024*1024, DEV_HEAP)
+      self.pending = entry = XDNAContext()
       qos = QoS(priority=0x200)
-      ctx = ioctl(self.fd, 0x40, CreateContext(qos_p=ct.addressof(qos), num_tiles=columns*self.metadata.core.row_count))
-      self.context, self.syncobj = ctx.handle, ctx.syncobj_handle
-      if not self.context or not self.syncobj: raise RuntimeError("driver returned an invalid hardware context or syncobj")
+      while True:
+        try:
+          ctx = ioctl(self.fd, 0x40, CreateContext(qos_p=ct.addressof(qos), num_tiles=columns*self.metadata.core.row_count))
+          break
+        except OSError as e:
+          # Firmware resource exhaustion can surface as EINVAL. Retry only CREATE,
+          # only after releasing one of our idle entries, and never after a timeout.
+          if not self.contexts or e.errno not in (errno.EINVAL, errno.EBUSY, errno.ENOSPC, errno.ENOMEM): raise
+          self._evict(next(iter(self.contexts)))
+      entry.handle, entry.syncobj = ctx.handle, ctx.syncobj_handle
+      if not entry.handle or not entry.syncobj: raise RuntimeError("driver returned an invalid hardware context or syncobj")
       pdi_bo = self.alloc(len(pdi), DEV)
-      self.kernel_buffers.append(pdi_bo)
+      entry.buffers.append(pdi_bo)
       pdi_bo.write(pdi)
       pdi_bo.sync(TO_DEVICE)
       config = ct.create_string_buffer(struct.pack('<4HIB3x', 1, 0, 0, 0, pdi_bo.handle, 0), 16)
-      ioctl(self.fd, 0x42, ConfigContext(handle=self.context, param_val=ct.addressof(config), param_val_size=16))
-      self.instructions = self.alloc(len(instructions), DEV)
-      self.kernel_buffers.append(self.instructions)
-      self.instructions.write(instructions)
-      self.instructions.sync(TO_DEVICE)
-      self.command = self.alloc(4096, CMD)
-      self.kernel_buffers.append(self.command)
-      self.instruction_words = len(instructions)//4
-      self.loaded = key
+      ioctl(self.fd, 0x42, ConfigContext(handle=entry.handle, param_val=ct.addressof(config), param_val_size=16))
+      entry.instructions = self.alloc(len(instructions), DEV)
+      entry.buffers.append(entry.instructions)
+      entry.instructions.write(instructions)
+      entry.instructions.sync(TO_DEVICE)
+      entry.command = self.alloc(4096, CMD)
+      entry.buffers.append(entry.command)
+      entry.instruction_words = len(instructions)//4
+      self.contexts[key] = self.active = entry
+      self.pending = None
     except BaseException as error:
       self._unload_after_error(error)
       raise
@@ -260,17 +312,18 @@ class XDNA:
   @serialized
   def run(self, args:list[XDNABuffer], timeout_ms:int=10000):
     self.check_open()
-    if self.loaded is None: raise RuntimeError("no kernel loaded")
+    if (ctx := self.active) is None: raise RuntimeError("no kernel loaded")
+    assert ctx.instructions is not None and ctx.command is not None
     if not 0 < timeout_ms <= 30000: raise ValueError("timeout must be 1..30000 ms")
     if any(a.device is not self or not a.handle for a in args): raise ValueError("invalid or foreign argument buffer")
-    packet = start_cu_packet(self.instructions.address, self.instruction_words, [a.address for a in args])
-    self.command.write(packet)
-    handles = (U32*(len(args)+1))(self.instructions.handle, *(a.handle for a in args))
+    packet = start_cu_packet(ctx.instructions.address, ctx.instruction_words, [a.address for a in args])
+    ctx.command.write(packet)
+    handles = (U32*(len(args)+1))(ctx.instructions.handle, *(a.handle for a in args))
     for arg in args: arg.sync(TO_DEVICE)
     try:
-      cmd = ioctl(self.fd, 0x46, ExecCmd(hwctx=self.context, cmd_handles=self.command.handle, cmd_count=1,
+      cmd = ioctl(self.fd, 0x46, ExecCmd(hwctx=ctx.handle, cmd_handles=ctx.command.handle, cmd_count=1,
                                        args=ct.addressof(handles), arg_count=len(handles)))
-      syncobj, point = U32(self.syncobj), U64(cmd.seq)
+      syncobj, point = U32(ctx.syncobj), U64(cmd.seq)
       wait = TimelineWait(handles=ct.addressof(syncobj), points=ct.addressof(point), timeout_nsec=time.monotonic_ns()+timeout_ms*1000000,
                           count_handles=1, flags=2)
       # KMQ completion is a standard DRM timeline syncobj. WAIT_CMD is not universal.
@@ -280,7 +333,7 @@ class XDNA:
           break
         except OSError as e:
           if e.errno != errno.EINTR: raise
-      state = struct.unpack('<I', self.command.read(4))[0] & 0xf
+      state = struct.unpack('<I', ctx.command.read(4))[0] & 0xf
       if state != 4: raise RuntimeError(f"NPU command completed with ERT state {state}, expected COMPLETED (4)")
       for arg in args: arg.sync(FROM_DEVICE)
     except BaseException as error:
@@ -306,6 +359,8 @@ class XDNA:
       if self.fd >= 0: os.close(self.fd)
       self.fd = -1
       self.heap = None
+      self.contexts.clear()
+      self.active = self.pending = None
     if errors: raise ExceptionGroup("XDNA cleanup failed", errors)
 
   def __enter__(self): return self
