@@ -32,10 +32,13 @@ def _q4k_program(out:UOp, x:UOp, weights:UOp, *, cores:int, implementation:str) 
   source = (support/'xdna_q4k.cpp').read_text()
   if implementation == 'vector':
     source = '#define q4k_accumulate q4k_accumulate_scalar\n'+source+'\n#undef q4k_accumulate\n'+(support/'xdna_q4k_vector.cpp').read_text()
-  spec = json.dumps({**meta, 'source':source, 'design':q4k_design(n,k,cores)},sort_keys=True)
+  return packed_program(out,x,weights,meta,source,q4k_design(n,k,cores),f"xdna_q4k_gemv_{implementation}_{n}_{k}")
+
+def packed_program(out:UOp, x:UOp, weights:UOp, meta:dict, source:str, design:str, name:str) -> UOp:
+  spec = json.dumps({**meta, 'source':source, 'design':design},sort_keys=True)
   params = (out.base,x.base,weights.base)
-  estimates = Estimates(ops=2*n*k, mem=sum(p['buffer_size'] for p in meta['params']))
-  sink = UOp.sink(*params, arg=KernelInfo(f"xdna_q4k_gemv_{implementation}_{n}_{k}", estimates=estimates))
+  estimates = Estimates(ops=2*out.max_shape[0]*x.max_shape[0], mem=sum(p['buffer_size'] for p in meta['params']))
+  sink = UOp.sink(*params, arg=KernelInfo(name, estimates=estimates))
   info = ProgramInfo(params=params, globals=(0,1,2), outs=(0,), ins=(1,2), target=Target('XDNA',arch='aie2p'))
   return UOp(Ops.PROGRAM, src=(sink, UOp(Ops.LINEAR,src=tuple(sink.toposort())), UOp(Ops.SOURCE,arg=spec)), arg=info)
 

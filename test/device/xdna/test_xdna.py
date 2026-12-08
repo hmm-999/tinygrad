@@ -210,6 +210,32 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_packed_q8(self):
+    import numpy as np
+    from tinygrad import Tensor, TinyJit
+    from tinygrad.renderer.xdna_q8 import q8_gemv
+    from test.device.xdna.test_xdna_q8 import inputs
+    tiles,weights,x = inputs(64)
+    packed = Tensor(tiles,device='XDNA').realize()
+    @TinyJit
+    def project(a): return q8_gemv(a,packed,implementation='vector').realize()
+    for scale in (1.,-0.5,0.25,-2.):
+      activation = x*scale
+      result = project(Tensor(activation,device='XDNA').realize()).numpy()
+      expected = weights.astype(np.float64) @ activation.astype(np.float64)
+      np.testing.assert_allclose(result,expected,rtol=3e-5,atol=5e-3)
+
+    # Each of the eight chunks takes the scalar range guard, first on an activation and then on a BF16 scale.
+    for extreme_activation in (True,False):
+      a = x.copy()
+      if extreme_activation: a[::256] = 2**25
+      else: tiles[:,:,:512].view('<u2')[:,:,0] = 0x2e80
+      activation,packed = Tensor(a,device='XDNA').realize(),Tensor(tiles.copy(),device='XDNA').realize()
+      scalar = q8_gemv(activation,packed,implementation='scalar').numpy()
+      vector = q8_gemv(activation,packed,implementation='vector').numpy()
+      self.assertTrue(np.isfinite(scalar).all())
+      np.testing.assert_array_equal(vector,scalar)
+
   def check_gated_delta(self):
     import numpy as np
     from tinygrad import Tensor, TinyJit
@@ -526,6 +552,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_deep_bf16_tiles()
     self.check_direct_gemm_views()
     self.check_packed_q4k()
+    self.check_packed_q8()
     self.check_gated_delta()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))

@@ -43,11 +43,12 @@ class TestXDNAProfile(unittest.TestCase):
       self.assertIs(self.raw.run([sentinel],timeout_ms=123),sentinel)
       self.now += 4
       return sentinel
+    categories = ('gemm','matvec','q4k_gemv','q8_gemv','gated_delta','gather','window','generic')
     with patch.object(XDNAProgram,'__call__',call), patch.object(XDNA,'load',load), patch.object(XDNA,'run',run):
       profile = XDNAProfile(self.path,{'context_cache':2})
       with contextlib.redirect_stdout(io.StringIO()), profile.phase('prefill',input_tokens=17):
         self.now += 3
-        for category in ('gemm','matvec','q4k_gemv','gated_delta','gather','window','generic'):
+        for category in categories:
           self.assertIs(self.program(category)(sentinel,wait=True),sentinel)
         self.now += 2
       self.assertIs(XDNAProgram.__call__,call)
@@ -56,7 +57,7 @@ class TestXDNAProfile(unittest.TestCase):
     report = json.loads(self.path.read_text())
     phase = report['phases'][0]
     self.assertEqual(report['metadata'],{'context_cache':2})
-    self.assertEqual((phase['wall_s'],phase['program_wall_s'],phase['other_inference_s']),(75,70,5))
+    self.assertEqual((phase['wall_s'],phase['program_wall_s'],phase['other_inference_s']),(10*len(categories)+5,10*len(categories),5))
     self.assertEqual(phase['input_tokens'],17)
     self.assertEqual(phase['validation'],{'status':'not_checked'})
     self.assertEqual(phase['gemm_input_dtypes'],{'float32':1})
@@ -64,7 +65,7 @@ class TestXDNAProfile(unittest.TestCase):
       self.assertEqual(category,{'calls':1,'failures':0,'wall_s':10,'raw_load_calls':1,'raw_load_s':2,
                                  'raw_run_calls':1,'raw_run_s':3,'other_program_s':5})
     self.assertEqual(observed,[('program',(sentinel,),{'wait':True}),('load',(b'pdi',b'inst'),{'columns':2}),
-                               ('run',([sentinel],),{'timeout_ms':123})]*7)
+                               ('run',([sentinel],),{'timeout_ms':123})]*len(categories))
 
   def test_failed_program_is_recorded_and_hooks_are_restored(self):
     error = RuntimeError('driver failed')

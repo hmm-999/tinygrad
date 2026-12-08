@@ -12,6 +12,7 @@ from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gem
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_matvec import validate_matvec
 from tinygrad.renderer.xdna_q4k import validate_q4k
+from tinygrad.renderer.xdna_q8 import validate_q8
 from tinygrad.renderer.xdna_window import evaluate, validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
@@ -26,8 +27,8 @@ def unpack_kernel(lib:bytes):
   if isinstance(meta,dict) and 'gated_delta' in meta:
     validate_delta(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
-  if isinstance(meta,dict) and 'q4k_gemv' in meta:
-    validate_q4k(meta)
+  if isinstance(meta,dict) and ('q4k_gemv' in meta or 'q8_gemv' in meta):
+    (validate_q4k if 'q4k_gemv' in meta else validate_q8)(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'matvec' in meta:
     validate_matvec(meta)
@@ -80,9 +81,9 @@ class XDNAProgram(Program['XDNADevice']):
         raise ValueError('XDNA GEMM dtypes do not match its signature')
       if self.meta.get('direct_gemm') and any(space != AddrSpace.GLOBAL for _,space,_,_ in self.signature):
         raise ValueError('XDNA direct GEMM requires global operands')
-    if 'q4k_gemv' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dt for (_,space,dtype,_),dt in
+    if ('q4k_gemv' in self.meta or 'q8_gemv' in self.meta) and any(space != AddrSpace.GLOBAL or dtype != dt for (_,space,dtype,_),dt in
                                       zip(self.signature,(dtypes.float32,dtypes.float32,dtypes.uint8))):
-      raise ValueError("XDNA Q4_K GEMV requires global FP32 output, FP32 activation and packed uint8 weights")
+      raise ValueError("XDNA packed GEMV requires global FP32 output, FP32 activation and packed uint8 weights")
     if 'gated_delta' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dtypes.float32 for _,space,dtype,_ in self.signature):
       raise ValueError("XDNA gated delta requires four global FP32 buffers")
 
@@ -101,7 +102,7 @@ class XDNAProgram(Program['XDNADevice']):
           if q['scalar'] or not (p['write'] or q['write']): continue
           x,y = (a.offset,b.offset) if isinstance(a,XDNAPointer) and isinstance(b,XDNAPointer) and a.bo is b.bo else (a,b)
           if max(x,y) < min(x+p['buffer_size'], y+q['buffer_size']): raise ValueError("XDNA overlapping writable parameter views are unsupported")
-      if self.meta.get('direct_gemm') or 'q4k_gemv' in self.meta or 'gated_delta' in self.meta: return self._direct(args,wait,timeout)
+      if self.meta.get('direct_gemm') or self.meta.keys() & {'q4k_gemv','q8_gemv','gated_delta'}: return self._direct(args,wait,timeout)
       if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
@@ -136,7 +137,7 @@ class XDNAProgram(Program['XDNADevice']):
       bos,views,copy_out = [],[],[]
       roles:tuple[int,...]|list[int]
       if 'gated_delta' in self.meta: roles = (2,3,0,1)  # controls, old state, new state, core
-      elif 'q4k_gemv' in self.meta: roles = (1,2,0)
+      elif 'q4k_gemv' in self.meta or 'q8_gemv' in self.meta: roles = (1,2,0)
       else: roles = self.meta['gemm']['roles']
       for role in roles:
         addr,p = args[role],self.meta['params'][role]

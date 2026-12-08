@@ -9,9 +9,11 @@ def q4k_core_count(n:int, k:int, cores:int|None=None) -> int:
   return cores
 
 def q4k_design(n:int, k:int, cores:int|None=None) -> str:
-  cores = q4k_core_count(n,k,cores)
+  return packed_gemv_design(n,k,q4k_core_count(n,k,cores),4736,'q4k')
+
+def packed_gemv_design(n:int, k:int, cores:int, tile_bytes:int, symbol:str) -> str:
   rows,chunks = n//(cores*32),k//256
-  tile_words = 4736//4
+  tile_words = tile_bytes//4
   a,b,c = f'memref<{k}xf32>',f'memref<{tile_words}xi32>','memref<32xf32>'
   weight_words = rows*cores*chunks*tile_words
   weights,result = f'memref<{weight_words}xi32>',f'memref<{n}xf32>'
@@ -40,11 +42,11 @@ def q4k_design(n:int, k:int, cores:int|None=None) -> str:
         %a = aie.objectfifo.acquire @activation(Consume, 1) : {a}
         scf.for %row = %zero to %rows step %one {{
           %c = aie.objectfifo.acquire {outgoing}(Produce, 1) : {c}
-          func.call @q4k_reset(%c) : ({c}) -> ()
+          func.call @{symbol}_reset(%c) : ({c}) -> ()
           scf.for %chunk = %zero to %chunks step %one {{
             %q = arith.index_cast %chunk : index to i32
             %b = aie.objectfifo.acquire {incoming}(Consume, 1) : {b}
-            func.call @q4k_accumulate(%a, %b, %c, %q) : ({a}, {b}, {c}, i32) -> ()
+            func.call @{symbol}_accumulate(%a, %b, %c, %q) : ({a}, {b}, {c}, i32) -> ()
             aie.objectfifo.release {incoming}(Consume, 1)
           }}
           aie.objectfifo.release {outgoing}(Produce, 1)
@@ -74,8 +76,8 @@ def q4k_design(n:int, k:int, cores:int|None=None) -> str:
   return f'''module {{
   aie.device(npu2_1col) {{
     %shim = aie.tile(0, 0)
-    func.func private @q4k_reset({c}) attributes {{link_with = "kernel.o"}}
-    func.func private @q4k_accumulate({a}, {b}, {c}, i32) attributes {{link_with = "kernel.o"}}
+    func.func private @{symbol}_reset({c}) attributes {{link_with = "kernel.o"}}
+    func.func private @{symbol}_accumulate({a}, {b}, {c}, i32) attributes {{link_with = "kernel.o"}}
 {layout}
     aie.runtime_sequence(%a : {a}, %w : {weights}, %c : {result}) {{
       aiex.npu.dma_memcpy_nd(%c[0,0,0,0][1,1,1,{n}][0,0,0,1]) {{metadata = @result, id = 2 : i64}} : {result}
