@@ -243,19 +243,34 @@ class TestXDNAHardware(unittest.TestCase):
     rng = np.random.default_rng(35)
     controls = rng.standard_normal((16,387),dtype=np.float32) * 0.05
     controls[:,384:386] = rng.uniform(0.1,0.9,(16,2))
-    ctrl,history = Tensor.empty(16,387,device='XDNA').realize(),Tensor.empty(16,128,128,device='XDNA').realize()
+    ctrl = Tensor.empty(16,387,device='XDNA').realize()
+    owner = Tensor(np.full(16*128*128+32,73.,np.float32),device='XDNA').realize()
+    def state_view(backing): return backing[16:-16].reshape(16,128,128)
+    history = state_view(owner)
     @TinyJit
     def step(c,h):
-      state,out = delta_step(c,h)
+      state,out = delta_step(c,state_view(h))
       return state.realize(out),out
+    @TinyJit
+    def advance(c,h):
+      # Only the readout escapes the graph. The next token must still see the updated state.
+      return delta_step(c,state_view(h),inplace=True)[1].realize()
     for i in range(4):
-      # Mixed head resets, changed input at the same addresses, and NaNs in history that a reset discards.
       controls[:,386] = (np.arange(16)+i)%2
-      old = rng.standard_normal((16,128,128),dtype=np.float32)
-      old[controls[:,386]==1] = np.nan
+      if i%2 == 0:
+        old = rng.standard_normal((16,128,128),dtype=np.float32)
+        old[controls[:,386]==1] = np.nan
+        owner._buffer().host[64:-64] = memoryview(old).cast('B')
+      else: old = history.numpy().copy()
       ctrl._buffer().host[:] = memoryview(controls).cast('B')
-      history._buffer().host[:] = memoryview(old).cast('B')
-      state,out = step(ctrl,history)
+      state,out = step(ctrl,owner)
+      np.testing.assert_array_equal(history.numpy(),old)
+      updated = advance(ctrl,owner)
+      np.testing.assert_array_equal(history.numpy(),state.numpy())
+      np.testing.assert_array_equal(updated.numpy(),out.numpy())
+      backing = owner.numpy()
+      np.testing.assert_array_equal(backing[16:-16].reshape(history.shape),state.numpy())
+      np.testing.assert_array_equal(np.concatenate((backing[:16],backing[-16:])),73.)
       q,k,v = np.split(controls[:,:384].astype(np.float64),3,axis=1)
       decayed = np.where(controls[:,386,None,None]!=0,0.0,old.astype(np.float64))*controls[:,384,None,None]
       delta = (v-np.einsum('hvk,hk->hv',decayed,k))*controls[:,385,None]

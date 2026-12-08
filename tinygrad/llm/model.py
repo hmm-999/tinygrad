@@ -1161,9 +1161,13 @@ class GatedDeltaNetBlock(FFNBlock):
       heads = self.num_v_heads
       controls = q.reshape(heads,-1).cat(k.reshape(heads,-1),v.reshape(heads,-1),alpha.reshape(heads,1),beta.reshape(heads,1),
                                         initial.float().expand(heads,1),dim=-1)
-      new_state,readout = delta_step(controls.contiguous(), self.recurrent_state.reshape(heads,self.head_v_dim,self.head_k_dim).contiguous())
-      store = self.recurrent_state.uop.after(self.recurrent_state.uop.store(new_state.reshape(self.recurrent_state.shape).uop))
-      core_out = Tensor(readout.reshape(1,heads,1,self.head_v_dim).uop.after(store,self.conv_state.uop.after(conv_state_stores[0])))
+      inplace = bool(getenv("XDNA_DELTA_INPLACE",1))
+      new_state,readout = delta_step(controls, self.recurrent_state.reshape(heads,self.head_v_dim,self.head_k_dim), inplace=inplace)
+      core_out = readout.reshape(1,heads,1,self.head_v_dim)
+      if not inplace:
+        store = self.recurrent_state.uop.store(new_state.reshape(self.recurrent_state.shape).uop)
+        core_out = Tensor(core_out.uop.after(self.recurrent_state.uop.after(store)))
+      core_out = Tensor(core_out.uop.after(self.conv_state.uop.after(conv_state_stores[0])))
     if core_out is not None:
       core = core_out.transpose(1, 2)
     else:

@@ -327,7 +327,9 @@ class XDNA:
     # including when separate tensor views occupy the same allocation.
     unique = dict.fromkeys(a.handle for a in args)
     handles = (U32*(len(unique)+1))(ctx.instructions.handle, *unique)
-    for a,(offset,size) in zip(args,views): a.sync(TO_DEVICE,offset,size)
+    # In-place DMA binds the same byte range for input and output. One sync per direction covers both ports.
+    sync_views = dict.fromkeys((a,offset,size) for a,(offset,size) in zip(args,views))
+    for a,offset,size in sync_views: a.sync(TO_DEVICE,offset,size)
     try:
       cmd = ioctl(self.fd, 0x46, ExecCmd(hwctx=ctx.handle, cmd_handles=ctx.command.handle, cmd_count=1,
                                        args=ct.addressof(handles), arg_count=len(handles)))
@@ -343,7 +345,7 @@ class XDNA:
           if e.errno != errno.EINTR: raise
       state = struct.unpack('<I', ctx.command.read(4))[0] & 0xf
       if state != 4: raise RuntimeError(f"NPU command completed with ERT state {state}, expected COMPLETED (4)")
-      for a,(offset,size) in zip(args,views): a.sync(FROM_DEVICE,offset,size)
+      for a,offset,size in sync_views: a.sync(FROM_DEVICE,offset,size)
     except BaseException as error:
       self._unload_after_error(error)  # Never reuse a command BO after a timeout or a failed command.
       raise

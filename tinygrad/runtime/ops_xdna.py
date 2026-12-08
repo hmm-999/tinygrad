@@ -85,7 +85,7 @@ class XDNAProgram(Program['XDNADevice']):
                                       zip(self.signature,(dtypes.float32,dtypes.float32,dtypes.uint8))):
       raise ValueError("XDNA packed GEMV requires global FP32 output, FP32 activation and packed uint8 weights")
     if 'gated_delta' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dtypes.float32 for _,space,dtype,_ in self.signature):
-      raise ValueError("XDNA gated delta requires four global FP32 buffers")
+      raise ValueError("XDNA gated delta requires global FP32 buffers")
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA uses a compile-time tile layout")
@@ -136,7 +136,8 @@ class XDNAProgram(Program['XDNADevice']):
     with ExitStack() as temps:
       bos,views,copy_out = [],[],[]
       roles:tuple[int,...]|list[int]
-      if 'gated_delta' in self.meta: roles = (2,3,0,1)  # controls, old state, new state, core
+      inplace = 'gated_delta' in self.meta and self.meta.get('inplace',False)
+      if 'gated_delta' in self.meta: roles = (2,0,1) if inplace else (2,3,0,1)
       elif 'q4k_gemv' in self.meta or 'q8_gemv' in self.meta: roles = (1,2,0)
       else: roles = self.meta['gemm']['roles']
       for role in roles:
@@ -154,9 +155,14 @@ class XDNAProgram(Program['XDNADevice']):
         storage = self.dev.allocator.alloc(size)
         temps.callback(self.dev.allocator.free,storage,size)
         if p['write']: copy_out.append((addr,storage.buf,size))
-        else: ctypes.memmove(storage.buf,addr,size)
+        if not p['write'] or (inplace and role==0): ctypes.memmove(storage.buf,addr,size)
         bos.append(storage.meta)
         views.append((0,size))
+      if inplace:
+        # controls, old state, new state, readout. The tile consumes each entire
+        # old strip before releasing the corresponding new strip to output DMA.
+        bos.insert(2,bos[1])
+        views.insert(2,views[1])
       start = time.perf_counter()
       self.dev.raw.run(bos,timeout_ms=10000 if timeout is None else timeout,views=views)
       elapsed = time.perf_counter()-start

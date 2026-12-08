@@ -167,8 +167,8 @@ class TestXDNAContextCache(unittest.TestCase):
     for invalid in ([],[(0,8),(0,8),(4092,8)],[(0,8),(0,8),(-4,8)],[(2,8),(0,8),(0,8)]):
       with self.assertRaisesRegex(ValueError,'DMA argument view'): dev.run([a,b,a],views=invalid)
     self.events.clear()
-    dev.run([a,b,a],views=[(12,16),(20,32),(64,16)])
-    self.assertEqual(struct.unpack_from('<QQQ',dev.active.command.data,28),(a.address+12,b.address+20,a.address+64))
+    dev.run([a,b,a,a],views=[(12,16),(20,32),(64,16),(12,16)])
+    self.assertEqual(struct.unpack_from('<QQQQ',dev.active.command.data,28),(a.address+12,b.address+20,a.address+64,a.address+12))
     self.assertEqual([e[-1] for e in self.events if e[0]=='execute'],[(dev.active.instructions.handle,a.handle,b.handle)])
     self.assertEqual([e[1:] for e in self.events if e[0]=='sync'],
                      [(bo.handle,direction,off,size) for direction in (x.TO_DEVICE,x.FROM_DEVICE)
