@@ -2,6 +2,8 @@
 
 The checkpoint-specific text runner executes tinygrad's 24 decoder blocks, final RMSNorm and tied vocabulary projection on the Ryzen AI 5 340 NPU. Given `The capital of France is`, it generated ` Paris.` (IDs 11751 and 13). The independent FP64 CPU implementation selected both IDs. The maximum absolute error across the vector run's 496,640 checked logits was 0.000304. The FP64 lead over the runner-up was 2.367 logits for ` Paris` and 0.974 for the period. [Runner](../extra/xdna/qwen35_decode.py) · [Independent complete forward](../extra/xdna/qwen35_decode_reference.py) · [Timings, output digests and per-layer errors](xdna-qwen35-generation.json)
 
+Later measurements eliminated the recurrent-state copy and distributed the recurrent update and vocabulary head over four tiles. [Updated timings](xdna-qwen35-state-updates.md)
+
 ## Reproduce
 
 Run inside the pinned Nix development shell with FLM's installed `Qwen3.5-2B-NPU2/model.q4nx` and its adjacent tokenizer files. The default input is a plain text completion. State restarts at position zero for each request. `--context` defaults to the greater of eight and the sequence capacity needed for the requested token budget. The reported run used eight slots and one sequence. The prompt's five IDs are 760, 6511, 314, 9338 and 369.
@@ -38,7 +40,7 @@ The Q8_0 output matrix contains 248,320 × 2,048 weights. Each request reuses th
 | Blocks 0–3 | 2.042 s | 1,314 | 2.46e-5 |
 | Blocks 0–23 | 11.588 s | 7,884 | 3.14e-4 |
 
-The prefix check ran `<|im_start|>` followed by `user`, compared every layer output, both persistent states in each recurrent block and every live K/V entry in each full-attention block. FP32 checks use `rtol=atol=2e-4`. The cache comparison allows one adjacent FP16 value plus that tolerance, since FP32 differences can place two correct projections on opposite sides of a rounding midpoint. Clearing only the first KV entry in block 23 changed the second output by 0.946 and matched the independently cleared reference. A complete pair issued 300 packed Q4_K projections and 36 fused recurrent updates. The same-position state assignment after each recurrence still produces about 2,340 generic packets per token across 18 layers. [Prefix benchmark](../extra/xdna/qwen35_prefix_bench.py) · [State assignment measurement](xdna-qwen35-block.md)
+The prefix check ran `<|im_start|>` followed by `user`, compared every layer output, both persistent states in each recurrent block and every live K/V entry in each full-attention block. FP32 checks use `rtol=atol=2e-4`. The cache comparison allows one adjacent FP16 value plus that tolerance, since FP32 differences can place two correct projections on opposite sides of a rounding midpoint. Clearing only the first KV entry in block 23 changed the second output by 0.946 and matched the independently cleared reference. A complete pair issued 300 packed Q4_K projections and 36 fused recurrent updates. The same-position state assignment after each recurrence at this revision produced about 2,340 generic packets per token across 18 layers. [Prefix benchmark](../extra/xdna/qwen35_prefix_bench.py) · [State assignment measurement](xdna-qwen35-block.md)
 
 ## Matched FastFlowLM comparison
 

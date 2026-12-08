@@ -1,0 +1,1489 @@
+{
+  "source": {
+    "baseline": "0dc4a35d82c2e8293c524858e25bb65b07d54358",
+    "state": "2d5c98cfeb16f54db2876b542d66370e56452013",
+    "head": "7e80b712f524c7b25ea1b8f511f3971129fd2e62"
+  },
+  "device": "Ryzen AI 5 340, AIE2P, two cached NPU contexts",
+  "openblas_num_threads": 2,
+  "seeded_delta_microbench": {
+    "seed": 726305,
+    "controls_digest": [
+      "d0c63edde27c94fb24d19650d32acf41ba21483d3067eec11122b615c25b6dd1",
+      "70691e88bbdb5bcbce52d1a847e3aa22238c6d07ce1e2bdb10d7db4085799a80",
+      "4537809cd1ccf5f20aaeccd867e915de0231c6dde3bee2d2583ec8d3411b63a2",
+      "0b61f1427ee7097919dfc07c690f18a55b8e6d6aa073e190636b3894754535a7",
+      "47b901a5559ec854a0ecb77b823a9369fbf15fa834668038a704b8fe638f71bf",
+      "66a12dd2d2d8e08e63ce3ad1d92d27d60d7d8b0fdfc07de24d2ebc1986ff6754"
+    ],
+    "initial_state_sha256": "e618cddaffe2f368c56e6d2782b5165f72b0e616befc6af11382aa57692b760e",
+    "modes": {
+      "1-separate": {
+        "samples_ms": [
+          73.16646201070398,
+          72.9378789983457,
+          70.33036700158846,
+          64.80778200784698,
+          72.95683400298003,
+          72.89956799650099,
+          72.92449400119949,
+          70.47324000450317,
+          64.83161600772291,
+          72.87158499821089
+        ],
+        "hashes": [
+          [
+            "d19bccad9f4b0f8438d04a53942feba1a17b6d9346479f9d0b8ca21b762908b1",
+            "47f9e1f7648d30c3b2e91f1f84d7fd37d9ff7d2db7eb30597c70440d1e050e34"
+          ],
+          [
+            "6015128de6aefe3f0ed66d6d08e1dba498db72abbbf685766adf127be1d8d531",
+            "737d461a983586c0db143d7834221c795ac3940cd4257c44d01b0baf6862fcdb"
+          ],
+          [
+            "eb4bc1a4140f240ee0e24c2c84470d9909f7ad53ac449117a8e3a9be6b205aa8",
+            "449d9ac3b682d18d372e10bc818c1bfc2c77d00ff4cb84eae55a58aa7ae954b6"
+          ],
+          [
+            "609f8523e85f937957956aa4fb3ea3d7f7bce229489336160999a8b019efee77",
+            "738ae9170e0bc377704055108063a97086d624675d819aa7f6d0cd8f4db79950"
+          ],
+          [
+            "f9e634f27e3adc645428f6f04a38f7e1d5ec1dc46a6bce78bc2f477858df53e5",
+            "1ebca7cc037d3ec8718f96a2e988e58a7f52818c6e4a3b1ef934cc7f0cc38e81"
+          ],
+          [
+            "b6dd5fa8091c7fde37dd82f32ce194b8134affa7a9d8f4394741648c86f5e7b6",
+            "0db52287d7463ebb51bb928f8a93eebd9f8f8916b036990b7b07ce46f99c3494"
+          ]
+        ],
+        "max_fp64_state_error": 5.8786910339669873e-08,
+        "max_fp64_readout_error": 1.3355436540019028e-07,
+        "median_ms": 72.88557649735594
+      },
+      "4-separate": {
+        "samples_ms": [
+          19.933453004341573,
+          19.909579001250677,
+          19.38097400125116,
+          17.808390999562107,
+          19.90017200296279,
+          20.155363003141247,
+          20.098679000511765,
+          19.439421012066305,
+          18.021874013356864,
+          19.9687980057206
+        ],
+        "hashes": [
+          [
+            "d19bccad9f4b0f8438d04a53942feba1a17b6d9346479f9d0b8ca21b762908b1",
+            "47f9e1f7648d30c3b2e91f1f84d7fd37d9ff7d2db7eb30597c70440d1e050e34"
+          ],
+          [
+            "6015128de6aefe3f0ed66d6d08e1dba498db72abbbf685766adf127be1d8d531",
+            "737d461a983586c0db143d7834221c795ac3940cd4257c44d01b0baf6862fcdb"
+          ],
+          [
+            "eb4bc1a4140f240ee0e24c2c84470d9909f7ad53ac449117a8e3a9be6b205aa8",
+            "449d9ac3b682d18d372e10bc818c1bfc2c77d00ff4cb84eae55a58aa7ae954b6"
+          ],
+          [
+            "609f8523e85f937957956aa4fb3ea3d7f7bce229489336160999a8b019efee77",
+            "738ae9170e0bc377704055108063a97086d624675d819aa7f6d0cd8f4db79950"
+          ],
+          [
+            "f9e634f27e3adc645428f6f04a38f7e1d5ec1dc46a6bce78bc2f477858df53e5",
+            "1ebca7cc037d3ec8718f96a2e988e58a7f52818c6e4a3b1ef934cc7f0cc38e81"
+          ],
+          [
+            "b6dd5fa8091c7fde37dd82f32ce194b8134affa7a9d8f4394741648c86f5e7b6",
+            "0db52287d7463ebb51bb928f8a93eebd9f8f8916b036990b7b07ce46f99c3494"
+          ]
+        ],
+        "max_fp64_state_error": 5.8786910339669873e-08,
+        "max_fp64_readout_error": 1.3355436540019028e-07,
+        "median_ms": 19.904875502106734
+      },
+      "4-inplace": {
+        "samples_ms": [
+          19.914948992663994,
+          19.8348509875359,
+          19.1818459861679,
+          17.862089996924624,
+          19.853406003676355,
+          20.062662006239407,
+          20.350553997559473,
+          19.206080003641546,
+          17.823638991103508,
+          19.968477005022578
+        ],
+        "hashes": [
+          [
+            "d19bccad9f4b0f8438d04a53942feba1a17b6d9346479f9d0b8ca21b762908b1",
+            "47f9e1f7648d30c3b2e91f1f84d7fd37d9ff7d2db7eb30597c70440d1e050e34"
+          ],
+          [
+            "6015128de6aefe3f0ed66d6d08e1dba498db72abbbf685766adf127be1d8d531",
+            "737d461a983586c0db143d7834221c795ac3940cd4257c44d01b0baf6862fcdb"
+          ],
+          [
+            "eb4bc1a4140f240ee0e24c2c84470d9909f7ad53ac449117a8e3a9be6b205aa8",
+            "449d9ac3b682d18d372e10bc818c1bfc2c77d00ff4cb84eae55a58aa7ae954b6"
+          ],
+          [
+            "609f8523e85f937957956aa4fb3ea3d7f7bce229489336160999a8b019efee77",
+            "738ae9170e0bc377704055108063a97086d624675d819aa7f6d0cd8f4db79950"
+          ],
+          [
+            "f9e634f27e3adc645428f6f04a38f7e1d5ec1dc46a6bce78bc2f477858df53e5",
+            "1ebca7cc037d3ec8718f96a2e988e58a7f52818c6e4a3b1ef934cc7f0cc38e81"
+          ],
+          [
+            "b6dd5fa8091c7fde37dd82f32ce194b8134affa7a9d8f4394741648c86f5e7b6",
+            "0db52287d7463ebb51bb928f8a93eebd9f8f8916b036990b7b07ce46f99c3494"
+          ]
+        ],
+        "max_fp64_state_error": 5.8786910339669873e-08,
+        "max_fp64_readout_error": 1.3355436540019028e-07,
+        "median_ms": 19.844128495606128
+      },
+      "1-inplace": {
+        "samples_ms": [
+          72.98643898684531,
+          72.89353800297249,
+          70.34635600575712,
+          64.75830099952873,
+          73.0082710069837,
+          72.92142799997237,
+          73.39340899488889,
+          70.6466499977978,
+          64.86113001301419,
+          72.92620799853466
+        ],
+        "hashes": [
+          [
+            "d19bccad9f4b0f8438d04a53942feba1a17b6d9346479f9d0b8ca21b762908b1",
+            "47f9e1f7648d30c3b2e91f1f84d7fd37d9ff7d2db7eb30597c70440d1e050e34"
+          ],
+          [
+            "6015128de6aefe3f0ed66d6d08e1dba498db72abbbf685766adf127be1d8d531",
+            "737d461a983586c0db143d7834221c795ac3940cd4257c44d01b0baf6862fcdb"
+          ],
+          [
+            "eb4bc1a4140f240ee0e24c2c84470d9909f7ad53ac449117a8e3a9be6b205aa8",
+            "449d9ac3b682d18d372e10bc818c1bfc2c77d00ff4cb84eae55a58aa7ae954b6"
+          ],
+          [
+            "609f8523e85f937957956aa4fb3ea3d7f7bce229489336160999a8b019efee77",
+            "738ae9170e0bc377704055108063a97086d624675d819aa7f6d0cd8f4db79950"
+          ],
+          [
+            "f9e634f27e3adc645428f6f04a38f7e1d5ec1dc46a6bce78bc2f477858df53e5",
+            "1ebca7cc037d3ec8718f96a2e988e58a7f52818c6e4a3b1ef934cc7f0cc38e81"
+          ],
+          [
+            "b6dd5fa8091c7fde37dd82f32ce194b8134affa7a9d8f4394741648c86f5e7b6",
+            "0db52287d7463ebb51bb928f8a93eebd9f8f8916b036990b7b07ce46f99c3494"
+          ]
+        ],
+        "max_fp64_state_error": 5.8786910339669873e-08,
+        "max_fp64_readout_error": 1.3355436540019028e-07,
+        "median_ms": 72.90748300147243
+      }
+    }
+  },
+  "real_q8_shards": [
+    {
+      "first": 0,
+      "rows": 2048,
+      "sha256": "3f8e08f35c6e073ccdd5844770fe5fab7f7cab129eb58d004ea5ea98fc0ea28e",
+      "max_abs": 5.018086377095443e-06,
+      "changed_input_sha256": "81992c6f66412932725f65c85229ef47bb666bdc731de064650b4a7cb6cfab0b",
+      "changed_input_max_abs": 3.2114057124665862e-06,
+      "median_s": {
+        "1": 0.010667432499758434,
+        "4": 0.0032599865007796325
+      },
+      "samples_s": {
+        "1": [
+          0.016160034996573813,
+          0.01003937800123822,
+          0.010142728991922922,
+          0.010370949996286072,
+          0.009997200992074795,
+          0.010963915003230795,
+          0.0111821470054565,
+          0.011022492006304674
+        ],
+        "4": [
+          0.0034378139971522614,
+          0.0035180129925720394,
+          0.003255648000049405,
+          0.0031324220035457984,
+          0.0032080399978440255,
+          0.0030838810052955523,
+          0.00326432500150986,
+          0.0033145869965665042
+        ]
+      }
+    },
+    {
+      "first": 247808,
+      "rows": 512,
+      "sha256": "82af4425ca4d2b20e9e1998ed0349ecd48d410db05cd25c4826dfb0b63959b94",
+      "max_abs": 1.787901181105056e-06,
+      "changed_input_sha256": "2b47fa187e8aa6807a01a6852f1dfa332173c1ea1a044fc7a2e1bf88f676922b",
+      "changed_input_max_abs": 2.022500528831017e-06,
+      "median_s": {
+        "1": 0.00310880750475917,
+        "4": 0.0013826764989062212
+      },
+      "samples_s": {
+        "1": [
+          0.0031820729927858338,
+          0.0032119880052050576,
+          0.0030784910049987957,
+          0.0030709669954376295,
+          0.0030376459908438846,
+          0.002967776992591098,
+          0.0031391240045195445,
+          0.0031483200000366196
+        ],
+        "4": [
+          0.0013722220028284937,
+          0.0012372430064715445,
+          0.0012112460099160671,
+          0.001399403001414612,
+          0.00154740599100478,
+          0.0014894090127199888,
+          0.001311240004724823,
+          0.0013931309949839488
+        ]
+      }
+    }
+  ],
+  "first_block": {
+    "copy_one_core": {
+      "model": "Qwen3.5-2B block 0",
+      "device": "XDNA",
+      "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+      "token_ids": [
+        248045,
+        846
+      ],
+      "precision": "FLM Q4_K main weights, packed on XDNA and predecoded on CPU; FP32 activations and state; FP64 CPU reference",
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ],
+      "rtol": 0.0002,
+      "atol": 0.0002,
+      "max_abs_errors": {
+        "first": {
+          "output": 6.3520266111449786e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        "second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        "second_after_reset": {
+          "output": 2.051634586053286e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 8.197137646881458e-06
+        },
+        "second_without_recurrent": {
+          "output": 4.277245393202733e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.0156190675347787e-05
+        },
+        "second_without_convolution": {
+          "output": 1.9309641205444983e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.215303159662895e-05
+        },
+        "warm_second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.068164587020874,
+        "recurrent": 0.046401165425777435,
+        "convolution": 0.9550479650497437
+      },
+      "program_calls": {
+        "generic": 32,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "raw_submissions": {
+        "generic": 336,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 42,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.19434777899004985,
+        "gemm": 0.02173757299897261,
+        "q4k_gemv": 0.08904574303596746,
+        "window": 0.11788500199327245,
+        "gated_delta": 0.1405243769986555
+      },
+      "total_submissions": 400,
+      "context_cache_capacity": 2,
+      "program_details": {
+        "r_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.00663222698494792
+        },
+        "E_2048": {
+          "calls": 12,
+          "submits": 20,
+          "wall_s": 0.025775589980185032
+        },
+        "r_16_2048": {
+          "calls": 4,
+          "submits": 8,
+          "wall_s": 0.021677763987099752
+        },
+        "xdna_q4k_gemv_vector_6144_2048": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.042486854013986886
+        },
+        "xdna_q4k_gemv_vector_2048_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.030912240021280013
+        },
+        "E_4_6144": {
+          "calls": 2,
+          "submits": 8,
+          "wall_s": 0.018108336997102015
+        },
+        "E_6144": {
+          "calls": 6,
+          "submits": 24,
+          "wall_s": 0.046977353005786426
+        },
+        "E_18432": {
+          "calls": 2,
+          "submits": 20,
+          "wall_s": 0.009850314992945641
+        },
+        "r_16_128": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.00852634897455573
+        },
+        "E_16_387": {
+          "calls": 2,
+          "submits": 32,
+          "wall_s": 0.07965452699863818
+        },
+        "xdna_gated_delta_step": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.14047042599122506
+        },
+        "E_262144": {
+          "calls": 2,
+          "submits": 260,
+          "wall_s": 0.10695785800635349
+        },
+        "E_16_128": {
+          "calls": 2,
+          "submits": 4,
+          "wall_s": 0.009149208999588154
+        },
+        "xdna_q4k_gemv_vector_2048_6144": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.015458780995686539
+        }
+      },
+      "timing": "warm two-token block replay with both FP32 outputs read back; independent pairs start at position zero",
+      "wall_s": [
+        0.5521417279960588,
+        0.5688241080060834,
+        0.5780362769874046,
+        0.5740619790012715,
+        0.5656817569979466
+      ],
+      "median_pair_s": 0.5688241080060834
+    },
+    "inplace_one_core": {
+      "model": "Qwen3.5-2B block 0",
+      "device": "XDNA",
+      "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+      "token_ids": [
+        248045,
+        846
+      ],
+      "precision": "FLM Q4_K main weights, packed on XDNA and predecoded on CPU; FP32 activations and state; FP64 CPU reference",
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ],
+      "rtol": 0.0002,
+      "atol": 0.0002,
+      "max_abs_errors": {
+        "first": {
+          "output": 6.3520266111449786e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        "second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        "second_after_reset": {
+          "output": 2.051634586053286e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 8.197137646881458e-06
+        },
+        "second_without_recurrent": {
+          "output": 4.277245393202733e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.0156190675347787e-05
+        },
+        "second_without_convolution": {
+          "output": 1.9309641205444983e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.215303159662895e-05
+        },
+        "warm_second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.068164587020874,
+        "recurrent": 0.046401165425777435,
+        "convolution": 0.9550479650497437
+      },
+      "program_calls": {
+        "generic": 30,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "raw_submissions": {
+        "generic": 76,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 42,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.0854086340405047,
+        "gemm": 0.021093379997182637,
+        "q4k_gemv": 0.08576366098714061,
+        "window": 0.11744412200641818,
+        "gated_delta": 0.14056977700965945
+      },
+      "total_submissions": 140,
+      "context_cache_capacity": 2,
+      "program_details": {
+        "r_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.00669406600354705
+        },
+        "E_2048": {
+          "calls": 12,
+          "submits": 20,
+          "wall_s": 0.02505988896882627
+        },
+        "r_16_2048": {
+          "calls": 4,
+          "submits": 8,
+          "wall_s": 0.021047775997431017
+        },
+        "xdna_q4k_gemv_vector_6144_2048": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.040896497972426005
+        },
+        "xdna_q4k_gemv_vector_2048_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.03014064399758354
+        },
+        "E_4_6144": {
+          "calls": 2,
+          "submits": 8,
+          "wall_s": 0.01906701699772384
+        },
+        "E_6144": {
+          "calls": 6,
+          "submits": 24,
+          "wall_s": 0.04599561000941321
+        },
+        "E_18432": {
+          "calls": 2,
+          "submits": 20,
+          "wall_s": 0.009576091993949376
+        },
+        "r_16_128": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.008614255973952822
+        },
+        "E_16_387": {
+          "calls": 2,
+          "submits": 32,
+          "wall_s": 0.07783166698936839
+        },
+        "xdna_gated_delta_step": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.14051857298181858
+        },
+        "E_16_128": {
+          "calls": 2,
+          "submits": 4,
+          "wall_s": 0.009499851992586628
+        },
+        "xdna_q4k_gemv_vector_2048_6144": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.014576701010810211
+        }
+      },
+      "timing": "warm two-token block replay with both FP32 outputs read back; independent pairs start at position zero",
+      "wall_s": [
+        0.458827531998395,
+        0.46678491799684707,
+        0.4640942969999742,
+        0.4675480439909734,
+        0.46687351699802093
+      ],
+      "median_pair_s": 0.46678491799684707
+    },
+    "inplace_four_cores": {
+      "model": "Qwen3.5-2B block 0",
+      "device": "XDNA",
+      "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+      "token_ids": [
+        248045,
+        846
+      ],
+      "precision": "FLM Q4_K main weights, packed on XDNA and predecoded on CPU; FP32 activations and state; FP64 CPU reference",
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ],
+      "rtol": 0.0002,
+      "atol": 0.0002,
+      "max_abs_errors": {
+        "first": {
+          "output": 6.3520266111449786e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        "second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        "second_after_reset": {
+          "output": 2.051634586053286e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 8.197137646881458e-06
+        },
+        "second_without_recurrent": {
+          "output": 4.277245393202733e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.0156190675347787e-05
+        },
+        "second_without_convolution": {
+          "output": 1.9309641205444983e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.215303159662895e-05
+        },
+        "warm_second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.068164587020874,
+        "recurrent": 0.046401165425777435,
+        "convolution": 0.9550479650497437
+      },
+      "program_calls": {
+        "generic": 30,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "raw_submissions": {
+        "generic": 76,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 42,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.08171747197047807,
+        "gemm": 0.02174212399404496,
+        "q4k_gemv": 0.08717928700207267,
+        "window": 0.11772221502906177,
+        "gated_delta": 0.040559723987826146
+      },
+      "total_submissions": 140,
+      "context_cache_capacity": 2,
+      "program_details": {
+        "r_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.006174148016725667
+        },
+        "E_2048": {
+          "calls": 12,
+          "submits": 20,
+          "wall_s": 0.023020511987851933
+        },
+        "r_16_2048": {
+          "calls": 4,
+          "submits": 8,
+          "wall_s": 0.021680331003153697
+        },
+        "xdna_q4k_gemv_vector_6144_2048": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.04181149500072934
+        },
+        "xdna_q4k_gemv_vector_2048_2048": {
+          "calls": 4,
+          "submits": 4,
+          "wall_s": 0.030701760988449678
+        },
+        "E_4_6144": {
+          "calls": 2,
+          "submits": 8,
+          "wall_s": 0.01925531700544525
+        },
+        "E_6144": {
+          "calls": 6,
+          "submits": 24,
+          "wall_s": 0.04524120897985995
+        },
+        "E_18432": {
+          "calls": 2,
+          "submits": 20,
+          "wall_s": 0.01011016899428796
+        },
+        "r_16_128": {
+          "calls": 6,
+          "submits": 6,
+          "wall_s": 0.008209071005694568
+        },
+        "E_16_387": {
+          "calls": 2,
+          "submits": 32,
+          "wall_s": 0.07824065900058486
+        },
+        "xdna_gated_delta_step": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.040520023001590744
+        },
+        "E_16_128": {
+          "calls": 2,
+          "submits": 4,
+          "wall_s": 0.0087277379934676
+        },
+        "xdna_q4k_gemv_vector_2048_6144": {
+          "calls": 2,
+          "submits": 2,
+          "wall_s": 0.014494746006675996
+        }
+      },
+      "timing": "warm two-token block replay with both FP32 outputs read back; independent pairs start at position zero",
+      "wall_s": [
+        0.3631039640022209,
+        0.3647788429952925,
+        0.3617219730076613,
+        0.36766361200716347,
+        0.3423869980033487
+      ],
+      "median_pair_s": 0.3631039640022209
+    }
+  },
+  "full_prefix": {
+    "model": "Qwen3.5-2B blocks 0-23",
+    "device": "XDNA",
+    "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+    "token_ids": [
+      248045,
+      846
+    ],
+    "context": 8,
+    "precision": "FLM Q4_K main projections, FP32 activations and recurrent state, FP16 KV cache; independent FP64 reference with FP16 KV",
+    "rtol": 0.0002,
+    "atol": 0.0002,
+    "kv_comparison": "one adjacent FP16 value plus the FP32 tolerance",
+    "max_abs_errors_by_token_and_layer": [
+      [
+        {
+          "output": 6.3520266111449786e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        {
+          "output": 1.0945900101866357e-05,
+          "conv_state": 4.5650374218553225e-05,
+          "recurrent_state": 4.217717510801577e-06
+        },
+        {
+          "output": 7.1449693699321415e-06,
+          "conv_state": 5.346860538679721e-05,
+          "recurrent_state": 2.44752663380865e-06
+        },
+        {
+          "output": 3.0480467507754128e-06,
+          "kv_cache": 0.000244140625
+        },
+        {
+          "output": 3.096399600721611e-06,
+          "conv_state": 0.00013155981157808583,
+          "recurrent_state": 2.8376529973783704e-05
+        },
+        {
+          "output": 2.848315663772638e-06,
+          "conv_state": 3.162996133454499e-05,
+          "recurrent_state": 2.523815033184107e-06
+        },
+        {
+          "output": 4.464104940815616e-06,
+          "conv_state": 4.272085464762654e-05,
+          "recurrent_state": 1.682782068565536e-06
+        },
+        {
+          "output": 4.466639017319807e-06,
+          "kv_cache": 0.0001220703125
+        },
+        {
+          "output": 4.3675498071493735e-06,
+          "conv_state": 6.107196890070554e-05,
+          "recurrent_state": 2.0875458650038148e-06
+        },
+        {
+          "output": 4.231847635871588e-06,
+          "conv_state": 2.37728257594938e-05,
+          "recurrent_state": 1.2041766824788525e-06
+        },
+        {
+          "output": 4.256164148230823e-06,
+          "conv_state": 2.2234452799807514e-05,
+          "recurrent_state": 4.6220485343251294e-07
+        },
+        {
+          "output": 6.7850650729006645e-06,
+          "kv_cache": 0.000244140625
+        },
+        {
+          "output": 8.5661364470635e-06,
+          "conv_state": 4.692821920393442e-05,
+          "recurrent_state": 3.5054594620942403e-06
+        },
+        {
+          "output": 6.635593198162093e-06,
+          "conv_state": 3.95244003844053e-05,
+          "recurrent_state": 7.005045720293035e-07
+        },
+        {
+          "output": 1.6955147449593255e-05,
+          "conv_state": 4.477419706816477e-05,
+          "recurrent_state": 1.3439188263839053e-06
+        },
+        {
+          "output": 1.931338327043619e-05,
+          "kv_cache": 0.0001220703125
+        },
+        {
+          "output": 1.783834593382938e-05,
+          "conv_state": 6.193276450172647e-05,
+          "recurrent_state": 2.5769278461984513e-05
+        },
+        {
+          "output": 1.6989760208474536e-05,
+          "conv_state": 5.8652491158994735e-05,
+          "recurrent_state": 1.2253622838409584e-05
+        },
+        {
+          "output": 1.585711156204539e-05,
+          "conv_state": 6.242586675142547e-05,
+          "recurrent_state": 1.484276532381923e-05
+        },
+        {
+          "output": 1.7581669643940145e-05,
+          "kv_cache": 0.00048828125
+        },
+        {
+          "output": 1.671996727070635e-05,
+          "conv_state": 5.147284409545705e-05,
+          "recurrent_state": 7.533042711727056e-06
+        },
+        {
+          "output": 1.7802865486471475e-05,
+          "conv_state": 5.444034857227109e-05,
+          "recurrent_state": 6.0462863596955074e-06
+        },
+        {
+          "output": 1.9650562525341808e-05,
+          "conv_state": 5.734269939416947e-05,
+          "recurrent_state": 6.549764145491466e-06
+        },
+        {
+          "output": 4.35603767474646e-05,
+          "kv_cache": 0.001953125
+        }
+      ],
+      [
+        {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        {
+          "output": 8.622062832364108e-06,
+          "conv_state": 4.5650374218553225e-05,
+          "recurrent_state": 2.5275475294961325e-06
+        },
+        {
+          "output": 8.22623174423498e-06,
+          "conv_state": 5.346860538679721e-05,
+          "recurrent_state": 3.8627084935072276e-06
+        },
+        {
+          "output": 2.4614299547920382e-05,
+          "kv_cache": 0.0009765625
+        },
+        {
+          "output": 2.5753297808517317e-05,
+          "conv_state": 0.00019307944023083667,
+          "recurrent_state": 2.700699949187424e-05
+        },
+        {
+          "output": 2.331365114205397e-05,
+          "conv_state": 8.718632782400704e-05,
+          "recurrent_state": 5.624236748769107e-06
+        },
+        {
+          "output": 1.669218725819377e-05,
+          "conv_state": 9.51929450498934e-05,
+          "recurrent_state": 4.28350115488918e-06
+        },
+        {
+          "output": 1.189061372297573e-05,
+          "kv_cache": 0.0009765625
+        },
+        {
+          "output": 1.06423084966778e-05,
+          "conv_state": 8.442916012152413e-05,
+          "recurrent_state": 1.1963861481056881e-05
+        },
+        {
+          "output": 1.0826611747965023e-05,
+          "conv_state": 8.698712438182099e-05,
+          "recurrent_state": 6.0761218083627e-06
+        },
+        {
+          "output": 1.1104991423224395e-05,
+          "conv_state": 5.162908578945635e-05,
+          "recurrent_state": 1.8036930637781168e-06
+        },
+        {
+          "output": 1.1253489556651425e-05,
+          "kv_cache": 0.00048828125
+        },
+        {
+          "output": 1.181114058401711e-05,
+          "conv_state": 8.913944334665302e-05,
+          "recurrent_state": 6.634401312766158e-06
+        },
+        {
+          "output": 1.2109505316409974e-05,
+          "conv_state": 8.386526622672363e-05,
+          "recurrent_state": 2.058947989991289e-06
+        },
+        {
+          "output": 1.4748309481227295e-05,
+          "conv_state": 7.334271825731875e-05,
+          "recurrent_state": 6.010713458383388e-06
+        },
+        {
+          "output": 1.2158944654672155e-05,
+          "kv_cache": 0.0009765625
+        },
+        {
+          "output": 1.4911779689569249e-05,
+          "conv_state": 9.879060550233021e-05,
+          "recurrent_state": 2.6404729541296135e-05
+        },
+        {
+          "output": 1.6534805788115392e-05,
+          "conv_state": 0.0001108431224161599,
+          "recurrent_state": 1.9085099090654367e-05
+        },
+        {
+          "output": 1.8785565193468745e-05,
+          "conv_state": 0.00012838454835417679,
+          "recurrent_state": 1.661359868165846e-05
+        },
+        {
+          "output": 2.4828376622543225e-05,
+          "kv_cache": 0.0009765625
+        },
+        {
+          "output": 2.755106024199261e-05,
+          "conv_state": 0.00014273349399651636,
+          "recurrent_state": 1.0041856420839324e-05
+        },
+        {
+          "output": 4.854975508478132e-05,
+          "conv_state": 0.0001435579151793931,
+          "recurrent_state": 1.3354777261609385e-05
+        },
+        {
+          "output": 5.6288327120124215e-05,
+          "conv_state": 0.00012319502033131258,
+          "recurrent_state": 5.970858222570374e-06
+        },
+        {
+          "output": 0.0003141592075417421,
+          "kv_cache": 0.00390625
+        }
+      ]
+    ],
+    "warm_final_state_errors": [
+      {
+        "conv_state": 0.00011016937167340757,
+        "recurrent_state": 1.1996042965423115e-05
+      },
+      {
+        "conv_state": 4.5650374218553225e-05,
+        "recurrent_state": 2.5275475294961325e-06
+      },
+      {
+        "conv_state": 5.346860538679721e-05,
+        "recurrent_state": 3.8627084935072276e-06
+      },
+      {
+        "kv_cache": 0.0009765625
+      },
+      {
+        "conv_state": 0.00019307944023083667,
+        "recurrent_state": 2.700699949187424e-05
+      },
+      {
+        "conv_state": 8.718632782400704e-05,
+        "recurrent_state": 5.624236748769107e-06
+      },
+      {
+        "conv_state": 9.51929450498934e-05,
+        "recurrent_state": 4.28350115488918e-06
+      },
+      {
+        "kv_cache": 0.0009765625
+      },
+      {
+        "conv_state": 8.442916012152413e-05,
+        "recurrent_state": 1.1963861481056881e-05
+      },
+      {
+        "conv_state": 8.698712438182099e-05,
+        "recurrent_state": 6.0761218083627e-06
+      },
+      {
+        "conv_state": 5.162908578945635e-05,
+        "recurrent_state": 1.8036930637781168e-06
+      },
+      {
+        "kv_cache": 0.00048828125
+      },
+      {
+        "conv_state": 8.913944334665302e-05,
+        "recurrent_state": 6.634401312766158e-06
+      },
+      {
+        "conv_state": 8.386526622672363e-05,
+        "recurrent_state": 2.058947989991289e-06
+      },
+      {
+        "conv_state": 7.334271825731875e-05,
+        "recurrent_state": 6.010713458383388e-06
+      },
+      {
+        "kv_cache": 0.0009765625
+      },
+      {
+        "conv_state": 9.879060550233021e-05,
+        "recurrent_state": 2.6404729541296135e-05
+      },
+      {
+        "conv_state": 0.0001108431224161599,
+        "recurrent_state": 1.9085099090654367e-05
+      },
+      {
+        "conv_state": 0.00012838454835417679,
+        "recurrent_state": 1.661359868165846e-05
+      },
+      {
+        "kv_cache": 0.0009765625
+      },
+      {
+        "conv_state": 0.00014273349399651636,
+        "recurrent_state": 1.0041856420839324e-05
+      },
+      {
+        "conv_state": 0.0001435579151793931,
+        "recurrent_state": 1.3354777261609385e-05
+      },
+      {
+        "conv_state": 0.00012319502033131258,
+        "recurrent_state": 5.970858222570374e-06
+      },
+      {
+        "kv_cache": 0.00390625
+      }
+    ],
+    "cleared_kv_errors": {
+      "output": 0.00038723242062221885,
+      "kv_cache": 0.00390625
+    },
+    "token_two_max_abs_effect_of_clearing_first_kv": 0.9457969665527344,
+    "output_sha256": [
+      "20ba497779072a17100e8294bdb8907671769e3a156ddbe4d66907a3035b431c",
+      "9b9ddbfb005d2f003e7b5ad40890d3a3e9776f4bc5223d6a6a11e6c6f71b68af"
+    ],
+    "program_calls": {
+      "generic": 756,
+      "gemm": 72,
+      "q4k_gemv": 300,
+      "window": 132,
+      "gated_delta": 36
+    },
+    "raw_submissions": {
+      "generic": 1944,
+      "gemm": 144,
+      "q4k_gemv": 300,
+      "window": 780,
+      "gated_delta": 36
+    },
+    "audited_program_wall_s": {
+      "generic": 2.157369107051636,
+      "gemm": 0.38707688805880025,
+      "q4k_gemv": 2.103815221998957,
+      "window": 2.161003509958391,
+      "gated_delta": 0.7300455819786293
+    },
+    "total_submissions": 3204,
+    "context_cache_capacity": 2,
+    "timing": "warm two-token prefix, position 0 then 1, both final FP32 readbacks included",
+    "wall_s": [
+      8.06492674499168,
+      8.078387469999143,
+      8.091346514003817,
+      8.061209949999466,
+      8.03902947199822
+    ],
+    "median_pair_s": 8.06492674499168
+  },
+  "prior_prefix_record": "xdna-qwen35-generation.json#all_blocks_npu",
+  "generation": {
+    "baseline": {
+      "model": "Qwen3.5-2B-NPU2",
+      "device": "XDNA",
+      "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+      "context": 8,
+      "precision": "packed Q4_K decoder, packed Q8_0 output head, FP32 arithmetic, FP16 KV cache",
+      "head": "vector",
+      "prompt": "The capital of France is",
+      "prompt_ids": [
+        760,
+        6511,
+        314,
+        9338,
+        369
+      ],
+      "generated_ids": [
+        11751,
+        13
+      ],
+      "completion": " Paris.",
+      "load_s": 11.068217506996007,
+      "runs": [
+        {
+          "prompt_decoder_s": 32.22150942699227,
+          "next_token_decoder_s": [
+            5.855071436992148
+          ],
+          "vocabulary_s": [
+            1.509454769999138,
+            1.417222005999065
+          ],
+          "first_token_s": 33.73119311899063,
+          "decode_step_s": [
+            7.272472625001683
+          ],
+          "request_s": 41.003665743992315
+        },
+        {
+          "prompt_decoder_s": 28.70215865400678,
+          "next_token_decoder_s": [
+            5.701543368995772
+          ],
+          "vocabulary_s": [
+            1.2165635709970957,
+            1.2111041680036578
+          ],
+          "first_token_s": 29.918884586004424,
+          "decode_step_s": [
+            6.9128120509994915
+          ],
+          "request_s": 36.831696637003915
+        },
+        {
+          "prompt_decoder_s": 28.98916896400624,
+          "next_token_decoder_s": [
+            5.786930428992491
+          ],
+          "vocabulary_s": [
+            1.2260395220073406,
+            1.2168516910023754
+          ],
+          "first_token_s": 30.215371938000317,
+          "decode_step_s": [
+            7.003942237002775
+          ],
+          "request_s": 37.21931417500309
+        }
+      ],
+      "timing": "one loaded model, each request starts at position zero, first run includes compilation and JIT capture",
+      "verification": [
+        {
+          "fp64_top_id": 11751,
+          "fp64_runner_up": 279,
+          "fp64_top_two_gap": 2.3668720164031427,
+          "max_abs_logit_error": 0.00030355600935294547,
+          "error_bounds_preserve_top1": true,
+          "logits_sha256": "eb007dfbd2f4a031dd3305677781edd67176570a8804d1d12b617229f2e3b6cd"
+        },
+        {
+          "fp64_top_id": 13,
+          "fp64_runner_up": 11,
+          "fp64_top_two_gap": 0.974421846027635,
+          "max_abs_logit_error": 0.00015888526075569231,
+          "error_bounds_preserve_top1": true,
+          "logits_sha256": "dfc69abcbe98f455c7ef7c13bb3b559a98340c72ec28732cd1c374a675d70ad4"
+        }
+      ],
+      "verification_s": 31.246721670002444
+    },
+    "optimized": {
+      "model": "Qwen3.5-2B-NPU2",
+      "device": "XDNA",
+      "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+      "context": 8,
+      "precision": "packed Q4_K decoder, packed Q8_0 output head, FP32 arithmetic, FP16 KV cache",
+      "head": "vector",
+      "prompt": "The capital of France is",
+      "prompt_ids": [
+        760,
+        6511,
+        314,
+        9338,
+        369
+      ],
+      "generated_ids": [
+        11751,
+        13
+      ],
+      "completion": " Paris.",
+      "load_s": 11.195765376003692,
+      "runs": [
+        {
+          "prompt_decoder_s": 23.446010950996424,
+          "next_token_decoder_s": [
+            3.924549481991562
+          ],
+          "vocabulary_s": [
+            0.6470896889950382,
+            0.5741579640016425
+          ],
+          "first_token_s": 24.09332837999682,
+          "decode_step_s": [
+            4.4988882990001
+          ],
+          "request_s": 28.59221667899692
+        },
+        {
+          "prompt_decoder_s": 19.556398403990897,
+          "next_token_decoder_s": [
+            3.806349724996835
+          ],
+          "vocabulary_s": [
+            0.3617905330029316,
+            0.37881263899907935
+          ],
+          "first_token_s": 19.918316451992723,
+          "decode_step_s": [
+            4.185380697002984
+          ],
+          "request_s": 24.103697148995707
+        },
+        {
+          "prompt_decoder_s": 19.811285275005503,
+          "next_token_decoder_s": [
+            3.9713469929993153
+          ],
+          "vocabulary_s": [
+            0.3762741379905492,
+            0.37446867299149744
+          ],
+          "first_token_s": 20.187718757006223,
+          "decode_step_s": [
+            4.345976672004326
+          ],
+          "request_s": 24.53369542901055
+        },
+        {
+          "prompt_decoder_s": 19.841452302003745,
+          "next_token_decoder_s": [
+            3.9823261150013423
+          ],
+          "vocabulary_s": [
+            0.3735702370031504,
+            0.3745746429922292
+          ],
+          "first_token_s": 20.215179077000357,
+          "decode_step_s": [
+            4.357067195000127
+          ],
+          "request_s": 24.572246272000484
+        }
+      ],
+      "timing": "one loaded model, each request starts at position zero, first run includes compilation and JIT capture",
+      "verification": [
+        {
+          "fp64_top_id": 11751,
+          "fp64_runner_up": 279,
+          "fp64_top_two_gap": 2.3668720164031427,
+          "max_abs_logit_error": 0.00030355600935294547,
+          "error_bounds_preserve_top1": true,
+          "logits_sha256": "eb007dfbd2f4a031dd3305677781edd67176570a8804d1d12b617229f2e3b6cd"
+        },
+        {
+          "fp64_top_id": 13,
+          "fp64_runner_up": 11,
+          "fp64_top_two_gap": 0.974421846027635,
+          "max_abs_logit_error": 0.00015888526075569231,
+          "error_bounds_preserve_top1": true,
+          "logits_sha256": "dfc69abcbe98f455c7ef7c13bb3b559a98340c72ec28732cd1c374a675d70ad4"
+        }
+      ],
+      "verification_s": 23.148950724003953
+    }
+  },
+  "warm_medians": {
+    "baseline": {
+      "ttft_s": 30.06712826200237,
+      "next_token_s": 6.958377144001133,
+      "next_decoder_s": 5.7442368989941315,
+      "head_s": 1.2167076309997356
+    },
+    "optimized": {
+      "ttft_s": 20.187718757006223,
+      "next_token_s": 4.345976672004326,
+      "next_decoder_s": 3.9713469929993153,
+      "head_s": 0.3745216579918633
+    }
+  },
+  "flm_source": "xdna-qwen35-generation.json#flm",
+  "historical_flm_next_token_s": 0.027998312999999997,
+  "longer_generation": {
+    "model": "Qwen3.5-2B-NPU2",
+    "device": "XDNA",
+    "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+    "context": 16,
+    "precision": "packed Q4_K decoder, packed Q8_0 output head, FP32 arithmetic, FP16 KV cache",
+    "head": "vector",
+    "prompt": "The first ten positive integers are",
+    "prompt_ids": [
+      760,
+      1118,
+      5600,
+      6572,
+      24959,
+      513
+    ],
+    "generated_ids": [
+      220,
+      16,
+      11,
+      220,
+      17,
+      11,
+      220,
+      18
+    ],
+    "completion": " 1, 2, 3",
+    "load_s": 12.168238719008514,
+    "runs": [
+      {
+        "prompt_decoder_s": 28.738790131988935,
+        "next_token_decoder_s": [
+          4.122643982002046,
+          4.057202467010939,
+          4.101943716988899,
+          4.055032948002918,
+          4.153164243005449,
+          4.136067216008087,
+          4.17599949700525
+        ],
+        "vocabulary_s": [
+          0.6605522820027545,
+          0.5033348389988532,
+          0.3792218310118187,
+          0.370100034007919,
+          0.3692869970109314,
+          0.3731530439981725,
+          0.37793111900100484,
+          0.37508695499855094
+        ],
+        "first_token_s": 29.399587841995526,
+        "decode_step_s": [
+          4.626166707996163,
+          4.436592986996402,
+          4.4722062190121505,
+          4.4244942239893135,
+          4.526484943999094,
+          4.514170380003634,
+          4.551251473996672
+        ],
+        "request_s": 60.950954777988954
+      },
+      {
+        "prompt_decoder_s": 24.85582027900091,
+        "next_token_decoder_s": [
+          4.136058550997404,
+          4.047996349007008,
+          4.08071015799942,
+          4.062787592993118,
+          4.140019547994598,
+          4.158674105987302,
+          4.111450639000395
+        ],
+        "vocabulary_s": [
+          0.37738546699984,
+          0.3722796509973705,
+          0.38535403700370807,
+          0.37917266400472727,
+          0.38003927399404347,
+          0.3791882179939421,
+          0.37497294299828354,
+          0.38269889599177986
+        ],
+        "first_token_s": 25.233366437998484,
+        "decode_step_s": [
+          4.5085065589955775,
+          4.433511848008493,
+          4.460046359003172,
+          4.442988507988048,
+          4.519370522000827,
+          4.533820604003267,
+          4.494285859997035
+        ],
+        "request_s": 56.625896697994904
+      }
+    ],
+    "timing": "one loaded model, each request starts at position zero, first run includes compilation and JIT capture",
+    "verification": [
+      {
+        "fp64_top_id": 220,
+        "fp64_runner_up": 25,
+        "fp64_top_two_gap": 1.0068381816086998,
+        "max_abs_logit_error": 0.0007044334726691304,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "f583a590aefa7c30805a5787245b2d1202622ccb91cbffc4b52481016a87b14d"
+      },
+      {
+        "fp64_top_id": 16,
+        "fp64_runner_up": 15,
+        "fp64_top_two_gap": 5.636139213313484,
+        "max_abs_logit_error": 0.00022683878817009173,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "86b709f0445f4604a09e2c05346c410787f55201aecdf99a74facf66acd6ac0f"
+      },
+      {
+        "fp64_top_id": 11,
+        "fp64_runner_up": 310,
+        "fp64_top_two_gap": 4.101174310731594,
+        "max_abs_logit_error": 0.0004630344619407367,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "dcb38e6bfb15b62db1e2fc34a5748ff0bfef5c5d91c449f1062fefa0aaf29e01"
+      },
+      {
+        "fp64_top_id": 220,
+        "fp64_runner_up": 17,
+        "fp64_top_two_gap": 4.816559273267764,
+        "max_abs_logit_error": 0.00014223397710572128,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "f2a89a338880fa4cda6d505e604269e42f01201a9823a1f572d6e21da5539ca7"
+      },
+      {
+        "fp64_top_id": 17,
+        "fp64_runner_up": 16,
+        "fp64_top_two_gap": 6.200877709759595,
+        "max_abs_logit_error": 0.00028202148487643797,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "dff042e6cfe911612d0d6a1c985ca46030d8b84e81a5faed722565e61f88488f"
+      },
+      {
+        "fp64_top_id": 11,
+        "fp64_runner_up": 18,
+        "fp64_top_two_gap": 8.79755191413799,
+        "max_abs_logit_error": 0.00020141139263074592,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "abc01461fc5808a3814672739de4ba494f323754e47a7c6e6249a81cad8873a7"
+      },
+      {
+        "fp64_top_id": 220,
+        "fp64_runner_up": 58317,
+        "fp64_top_two_gap": 3.413524507416554,
+        "max_abs_logit_error": 0.00019999164946193915,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "8f0b9d2783205bbc3b1be0d12edfc42ec098a44730ab98be708d99053380eb2d"
+      },
+      {
+        "fp64_top_id": 18,
+        "fp64_runner_up": 19,
+        "fp64_top_two_gap": 7.609436519588712,
+        "max_abs_logit_error": 0.00024203755074125866,
+        "error_bounds_preserve_top1": true,
+        "logits_sha256": "e91470f5889e74b605e5109f6593da94494758ea86f05149fcf22270ae3715f3"
+      }
+    ],
+    "verification_s": 39.54189554300683
+  }
+}
