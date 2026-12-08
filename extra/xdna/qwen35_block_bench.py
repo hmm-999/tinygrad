@@ -31,6 +31,7 @@ def audit(run, *, packed_projections=12, recurrent_updates=2):
   raw = Device['XDNA'].raw
   original,submit = XDNAProgram.__call__,raw.run
   programs,submissions,wall = Counter(),Counter(),Counter()
+  by_name = {}
   count = 0
   def counted(*args,**kwargs):
     nonlocal count
@@ -42,7 +43,12 @@ def audit(run, *, packed_projections=12, recurrent_updates=2):
     category = next((k for k in ('q4k_gemv','gated_delta','gemm','matvec','window','gather') if k in p.meta),'generic')
     programs[category] += 1
     submissions[category] += count-start
-    wall[category] += time.perf_counter()-begin
+    elapsed = time.perf_counter()-begin
+    wall[category] += elapsed
+    stats = by_name.setdefault(p.name,{'calls':0,'submits':0,'wall_s':0.0})
+    stats['calls'] += 1
+    stats['submits'] += count-start
+    stats['wall_s'] += elapsed
     return ret
   with patch.object(raw,'run',counted),patch.object(XDNAProgram,'__call__',program): run()
   if programs['q4k_gemv']!=packed_projections or submissions['q4k_gemv']!=packed_projections:
@@ -51,7 +57,7 @@ def audit(run, *, packed_projections=12, recurrent_updates=2):
   if programs['gated_delta']!=expected_delta or submissions['gated_delta']!=expected_delta:
     raise AssertionError(f'expected {expected_delta} fused state updates, got {submissions}')
   return {'program_calls':dict(programs),'raw_submissions':dict(submissions),'audited_program_wall_s':dict(wall),
-          'total_submissions':count,'context_cache_capacity':raw.context_cache}
+          'total_submissions':count,'context_cache_capacity':raw.context_cache,'program_details':by_name}
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)

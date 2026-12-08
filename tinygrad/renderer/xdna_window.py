@@ -1,7 +1,7 @@
 """Bounded staging for nested independent loops and symbolic buffer offsets."""
 import functools, itertools, math
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, prod, round_up
+from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 MAX_WINDOW_BATCH = 16
@@ -88,6 +88,41 @@ def difference_bounds(a:UOp, b:UOp) -> tuple[int,int]:
   return (sum(min(c*int(u.vmin),c*int(u.vmax)) for u,c in terms.items()),
           sum(max(c*int(u.vmin),c*int(u.vmax)) for u,c in terms.items()))
 
+def row_address(index:UOp, row:UOp, lane:UOp) -> tuple[int,int]:
+  from tinygrad.renderer.xdna import affine_stride
+  stride = affine_stride(index,row)
+  lo,hi = difference_bounds(index,row*stride+lane)
+  if lo != hi: raise NotImplementedError('XDNA row segment needs a unit lane stride and constant offset')
+  return stride,lo
+
+def row_segments(accesses:list[UOp], indices:dict[UOp,UOp], users:dict[UOp,list[UOp]],
+                 row:UOp, lane:UOp, width:int) -> tuple[int,list[list[int]]]|None:
+  spans:dict[int,tuple[int,int]] = {}
+  strides = set()
+  for a in accesses:
+    try: stride,bias = row_address(indices[a],row,lane)
+    except NotImplementedError: return None
+    strides.add(stride)
+    loads = users.get(a,[])
+    if not loads or any(u.op is not Ops.LOAD or u.src[0] is not a or len(u.src) not in (1,3) for u in loads): return None
+    for load in loads:
+      lo,hi = 0,width
+      if len(load.src)==3:
+        for term in load.src[2].split_uop(Ops.AND):
+          if term.op is not Ops.CMPLT: continue
+          a0,a1 = term.src
+          if a0 is lane: hi = min(hi,int(a1.vmax))
+          if a1 is lane: lo = max(lo,int(a0.vmin)+1)
+      if lo>=hi: return None
+      prev = spans.get(bias,(lo,hi))
+      spans[bias] = min(prev[0],lo),max(prev[1],hi)
+  segments = [[bias,lo,hi] for bias,(lo,hi) in sorted(spans.items())]
+  if len(strides)!=1 or len(segments)<2 or any(b+h>=c+l for (b,_,h),(c,l,_) in zip(segments,segments[1:])): return None
+  stride = strides.pop()
+  start,end = sorted((0,stride*(int(row.src[0].vmax)-1)))
+  if start+segments[0][0]+segments[0][1]<0 or end+segments[-1][0]+segments[-1][2]>accesses[0].src[0].max_numel(): return None
+  return stride,segments
+
 def expression(u:UOp, refs:dict[UOp,list]):
   u = u.without_after
   if u in refs: return refs[u]
@@ -136,7 +171,7 @@ def validate_window(meta):
   if set(meta) != {'window','params','size','batch'}: raise ValueError('invalid XDNA window metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_WINDOW_BATCH: raise ValueError('invalid XDNA window batch size')
   w,params = meta['window'],meta['params']
-  if not isinstance(w,dict) or set(w) != {'axes','chunk'}: raise ValueError('invalid XDNA window plan')
+  if not isinstance(w,dict) or set(w)-{'compute_tiles'} != {'axes','chunk'}: raise ValueError('invalid XDNA window plan')
   if not isinstance(w['axes'],list) or len(w['axes']) > 8: raise ValueError('invalid XDNA window axes')
   if type(w['chunk']) is not int or w['chunk'] < 1: raise ValueError('invalid XDNA window chunk')
   if not isinstance(params,list) or not 1 <= len(params) <= 16: raise ValueError('invalid XDNA window parameters')
@@ -145,7 +180,8 @@ def validate_window(meta):
   # padded packets no-ops even when this plan has no selected outer loops.
   end,args = round_up(4*(2*len(w['axes'])+len(params)+1),64),[]
   for p in params:
-    if not isinstance(p,dict) or set(p)-{'planes'} != {'offset','size','buffer_size','scalar','write','base','itemsize','step','bounds'}:
+    if (not isinstance(p,dict) or ('planes' in p and 'segments' in p) or
+        set(p)-{'planes','segments'} != {'offset','size','buffer_size','scalar','write','base','itemsize','step','bounds'}):
       raise ValueError('invalid XDNA window parameter')
     if any(type(p[k]) is not int for k in ('offset','size','buffer_size','itemsize','step')): raise ValueError('invalid XDNA window storage')
     if (p['itemsize'] not in (1,2,4,8) or p['offset'] < end or p['offset']%64 or p['size'] <= 0 or
@@ -173,7 +209,21 @@ def validate_window(meta):
     if lo < 0 or hi < 1: raise ValueError('invalid XDNA loop bound')
     axes.append((0,hi-1))
   if w['chunk'] > (axes[-1][1]+1 if axes else 1): raise ValueError('invalid XDNA chunk bound')
-  for p in params: expression_bounds(p['base'],args,axes)
+  for p in params:
+    if 'segments' not in p:
+      expression_bounds(p['base'],args,axes)
+      continue
+    spans = p['segments']
+    if (p['write'] or p['scalar'] or p['step']!=1 or len(axes)!=2 or type(width:=w['axes'][1]) is not int or w['chunk']!=width or
+        not isinstance(spans,list) or len(spans)<2 or any(not isinstance(s,list) or len(s)!=3 or any(type(v) is not int for v in s) for s in spans)):
+      raise ValueError('invalid XDNA read-only row segments')
+    start,end = expression_bounds(p['base'],args,axes[:1])
+    if (any(not 0<=lo<hi<=width or start+b+lo<0 or (end+b+hi)*p['itemsize']>p['buffer_size'] for b,lo,hi in spans) or
+        any(b>=c or b+h>=c+l for (b,_,h),(c,l,_) in zip(spans,spans[1:])) or p['size']!=sum(hi-lo for _,lo,hi in spans)*p['itemsize']):
+      raise ValueError('invalid XDNA read-only row segment bounds')
+  if 'compute_tiles' in w and (type(w['compute_tiles']) is not int or w['compute_tiles']!=2 or
+                               meta['batch']!=MAX_WINDOW_BATCH or not any('segments' in p for p in params)):
+    raise ValueError('invalid XDNA window compute tiles')
 
 def window_steps(meta, args):
   for arg,p in zip(args,meta['params']):
@@ -251,6 +301,18 @@ def window_plan(uops:list[UOp]):
           offsets = sorted({a for a,_ in bounds})
           if (len(offsets)>1 and all(a==b for a,b in bounds) and offsets[0]>=0 and offsets[-1]+width<=p.max_numel() and
               all(a+width<=b for a,b in zip(offsets,offsets[1:]))): planes[p] = offsets
+      # A whole row can read disjoint source runs at row*stride+bias+lane.
+      # Only direct LOAD predicates constrain lanes. All uses of an address
+      # must be covered, including any unguarded use of the same address.
+      segments = {}
+      if len(ranges)==count==2 and type(width:=axis_exprs[1]) is int:
+        users:dict[UOp,list[UOp]] = {}
+        for u in uops:
+          for s in u.src:
+            if s.op is Ops.INDEX: users.setdefault(s,[]).append(u)
+        for p in params:
+          if p not in written and p.addrspace==AddrSpace.GLOBAL and len(accesses[p])>1:
+            if (runs:=row_segments(accesses[p],indices,users,chosen[0],chosen[1],width)) is not None: segments[p] = runs
       def plan(chunk):
         shift = UOp.variable('xdna_lane',0,chunk-1,dtypes.int32) if chunk > 1 else UOp.const(0,dtypes.int32)
         at_tile = aliases | residuals | ({chosen[-1]:aliases[chosen[-1]]+shift} if count else {})
@@ -260,6 +322,9 @@ def window_plan(uops:list[UOp]):
           scalar,itemsize = p.addrspace == AddrSpace.ALU,p.dtype.itemsize
           base,size,step = UOp.const(0,dtypes.int32),p.max_numel()*itemsize,1
           if p in planes: base,size = aliases[chosen[0]],len(planes[p])*chunk*itemsize
+          elif p in segments:
+            stride,runs = segments[p]
+            base,size = (aliases[chosen[0]]*stride).simplify(),sum(hi-lo for _,lo,hi in runs)*itemsize
           elif not scalar and accesses[p]:
             base = indices[accesses[p][0]].substitute(at_base,walk=True).simplify()
             tile_indices = [indices[a].substitute(at_tile,walk=True).simplify() for a in accesses[p]]
@@ -281,9 +346,18 @@ def window_plan(uops:list[UOp]):
           offset = round_up(offset,64)
           result.append({'offset':offset,'size':size,'buffer_size':p.max_numel()*itemsize,'scalar':scalar,
                          'write':p in written,'base':expression(base,refs),**({'planes':planes[p]} if p in planes else {}),
+                         **({'segments':segments[p][1]} if p in segments else {}),
                          'itemsize':itemsize,'step':step,'bounds':[int(p.vmin),int(p.vmax)] if scalar else None})
           offset += size
         return {'window':{'axes':axis_exprs,'chunk':chunk},'params':result,'size':round_up(offset,64),'batch':MAX_WINDOW_BATCH}
+      if segments:
+        try:
+          meta = plan(axis_exprs[1])
+          meta['batch'] = min(MAX_WINDOW_BATCH,int(chosen[0].src[0].vmax))
+          if meta['batch']==MAX_WINDOW_BATCH and not getenv('XDNA_SINGLE_TILE',0): meta['window']['compute_tiles'] = 2
+          validate_window(meta)
+          return chosen,params,meta
+        except (NotImplementedError,ValueError): segments.clear()
       meta = plan(1)
       if meta['size'] > 16384: continue
       lo,hi = 1,int(chosen[-1].src[0].vmax) if count else 1

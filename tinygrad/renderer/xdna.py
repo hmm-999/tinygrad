@@ -8,7 +8,7 @@ from tinygrad.renderer.xdna_gemm import direct_gemm_eligible, MAX_GEMM_BATCH, ma
 from tinygrad.renderer.xdna_matvec import match_matvec
 from tinygrad.renderer.xdna_direct import render_direct_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
-from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, window_plan
+from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, row_address, window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -163,8 +163,9 @@ class XDNACompiler(Compiler):
       cxx = 'q4k_gemv' in spec or 'q8_gemv' in spec or spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
+      layout = spec.get('gemm',spec.get('window',{}))
       design = spec.pop('design') if 'design' in spec else \
-        tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),spec.get('gemm',{}).get('compute_tiles',1))
+        tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),layout.get('compute_tiles',1))
       (root/'design.mlir').write_text(design)
       commands = [
         [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',
@@ -254,6 +255,14 @@ class XDNARenderer(ClangRenderer):
         base,_ = difference_bounds(normalize_index(idx),lane)
         offset = planes.index(base)*self.windowing[2]['window']['chunk']
         return f'({self[buf]}+({offset}+({self[lane]}-tg_window[0])))'
+      if segments:=param.get('segments'):
+        row,lane = self.windowing[0]
+        _,bias = row_address(normalize_index(idx),row,lane)
+        offset = 0
+        for b,lo,hi in segments:
+          if b==bias: return f'({self[buf]}+({self[lane]}+({offset-lo})))'
+          offset += hi-lo
+        raise ValueError('missing XDNA row segment for source index')
       i,step = 2*len(self.windowing[0])+p,param['step']
       return f'({self[buf]}+((({self[idx]})-tg_window[{i}])/{step}))'
     if self.tiling and buf in self.tiling[3]:

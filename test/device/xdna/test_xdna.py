@@ -210,6 +210,28 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_segmented_row_pack(self):
+    import numpy as np
+    from tinygrad import Device, Tensor
+    rng = np.random.default_rng(82)
+    rows = 19  # one full two-tile batch and a partially filled batch
+    # Unique, exactly representable values make this a bitwise layout check across both tiles.
+    backing = (rng.permutation(3*rows*128+32).astype(np.float32)-4096)*0.125
+    tails = rng.standard_normal((rows,3),dtype=np.float32)
+    src = Tensor(backing.copy(),device='XDNA').realize()
+    tail = Tensor(tails,device='XDNA').realize()
+    dst = Tensor(np.full(rows*387+32,71.,dtype=np.float32),device='XDNA').realize()
+    q,k,v = (p.reshape(rows,128) for p in src[16:-16].split(rows*128))
+    raw = Device['XDNA'].raw
+    with patch.object(raw,'run',wraps=raw.run) as submit:
+      dst[16:-16].reshape(rows,387).assign((q*3).cat(k*-2,v+5,tail,dim=1)).realize()
+    self.assertEqual(submit.call_count,2)
+    q0,k0,v0 = backing[16:-16].reshape(3,rows,128)
+    result = dst.numpy()
+    np.testing.assert_array_equal(result[16:-16].reshape(rows,387),np.concatenate((q0*3,k0*-2,v0+5,tails),axis=1))
+    np.testing.assert_array_equal(np.concatenate((result[:16],result[-16:])),71.)
+    np.testing.assert_array_equal(src.numpy(),backing)
+
   def check_packed_q8(self):
     import numpy as np
     from tinygrad import Tensor, TinyJit
@@ -578,6 +600,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_packed_q4k()
     self.check_packed_q8()
     self.check_gated_delta()
+    self.check_segmented_row_pack()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))
     import numpy as np

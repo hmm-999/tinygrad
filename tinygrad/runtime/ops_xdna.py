@@ -64,7 +64,7 @@ def unpack_kernel(lib:bytes):
 class XDNAProgram(Program['XDNADevice']):
   def __init__(self, dev:XDNADevice, obj:TinyELF, links=None):
     if links: raise NotImplementedError("XDNA external kernel linking is not supported")
-    self.dev, self.signature = dev, obj.signature
+    self.dev, self.signature, self.name = dev, obj.signature, obj.name
     self.meta, self.pdi, self.instructions = unpack_kernel(obj.lib)
     if len(self.signature) != len(self.meta['params']): raise ValueError("XDNA signature mismatch")
     for (_, space, dtype, shape), p in zip(self.signature, self.meta['params']):
@@ -192,6 +192,13 @@ class XDNAProgram(Program['XDNADevice']):
       for i,(arg,p,base) in enumerate(zip(args,self.meta['params'],bases)):
         if p['scalar']: continue
         itemsize,step = p['itemsize'],p['step']
+        if segments:=p.get('segments'):
+          # The kernel addresses each guarded lane within its packed row segment.
+          offset = p['offset']
+          for bias,lo,hi in segments:
+            staging.append((arg+(base+bias+lo)*itemsize,offset,hi-lo,itemsize,1,False))
+            offset += (hi-lo)*itemsize
+          continue
         if planes:=p.get('planes'):
           pitch = self.meta['window']['chunk']*itemsize
           staging.extend((arg+(base+plane)*itemsize,p['offset']+j*pitch,ends[0]-coords[0],itemsize,1,False) for j,plane in enumerate(planes))
