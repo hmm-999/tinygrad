@@ -11,6 +11,7 @@ from tinygrad.renderer.xdna_delta import validate_delta
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_matvec import validate_matvec
+from tinygrad.renderer.xdna_pointwise import validate_pointwise
 from tinygrad.renderer.xdna_q4k import validate_q4k
 from tinygrad.renderer.xdna_q8 import validate_q8
 from tinygrad.renderer.xdna_window import evaluate, validate_window, window_steps
@@ -24,6 +25,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'pointwise' in meta:
+    validate_pointwise(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'gated_delta' in meta:
     validate_delta(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -71,6 +75,8 @@ class XDNAProgram(Program['XDNADevice']):
       if (space == AddrSpace.ALU) != p['scalar'] or prod(to_max_shape(shape))*dtype.itemsize != p['buffer_size']:
         raise ValueError("XDNA argument storage does not match its signature")
       if 'window' in self.meta and p['itemsize'] != dtype.itemsize: raise ValueError('XDNA window element size does not match its signature')
+      if 'pointwise' in self.meta and (space != AddrSpace.GLOBAL or p['itemsize'] != dtype.itemsize):
+        raise ValueError('XDNA pointwise operand does not match its signature')
       if 'matvec' in self.meta and (dtype != (dtypes.int32 if p['scalar'] else dtypes.float32) or
                                     space != (AddrSpace.ALU if p['scalar'] else AddrSpace.GLOBAL)):
         raise ValueError('XDNA matvec operand does not match its signature')
@@ -101,8 +107,11 @@ class XDNAProgram(Program['XDNADevice']):
         for b, q in zip(args[i+1:], params[i+1:]):
           if q['scalar'] or not (p['write'] or q['write']): continue
           x,y = (a.offset,b.offset) if isinstance(a,XDNAPointer) and isinstance(b,XDNAPointer) and a.bo is b.bo else (a,b)
-          if max(x,y) < min(x+p['buffer_size'], y+q['buffer_size']): raise ValueError("XDNA overlapping writable parameter views are unsupported")
-      if self.meta.get('direct_gemm') or self.meta.keys() & {'q4k_gemv','q8_gemv','gated_delta'}: return self._direct(args,wait,timeout)
+          sx,sy = p['buffer_size'],q['buffer_size']
+          if pw:=self.meta.get('pointwise'):
+            x,y,sx,sy = x+p['offset'],y+q['offset'],pw['trips']*p['itemsize'],pw['trips']*q['itemsize']
+          if max(x,y) < min(x+sx,y+sy): raise ValueError("XDNA overlapping writable parameter views are unsupported")
+      if self.meta.get('direct_gemm') or self.meta.keys() & {'q4k_gemv','q8_gemv','gated_delta','pointwise'}: return self._direct(args,wait,timeout)
       if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
@@ -136,26 +145,28 @@ class XDNAProgram(Program['XDNADevice']):
     with ExitStack() as temps:
       bos,views,copy_out = [],[],[]
       roles:tuple[int,...]|list[int]
+      pointwise = self.meta.get('pointwise')
       inplace = 'gated_delta' in self.meta and self.meta.get('inplace',False)
-      if 'gated_delta' in self.meta: roles = (2,0,1) if inplace else (2,3,0,1)
+      if pointwise: roles = pointwise['roles']
+      elif 'gated_delta' in self.meta: roles = (2,0,1) if inplace else (2,3,0,1)
       elif 'q4k_gemv' in self.meta or 'q8_gemv' in self.meta: roles = (1,2,0)
       else: roles = self.meta['gemm']['roles']
       for role in roles:
         addr,p = args[role],self.meta['params'][role]
-        size = p['buffer_size']
+        offset,size = (p['offset'],pointwise['trips']*p['itemsize']) if pointwise else (0,p['buffer_size'])
         if isinstance(addr,XDNAPointer):
-          if addr.bo.device is not self.dev.raw or not addr.bo.handle or size > addr.nbytes:
+          if addr.bo.device is not self.dev.raw or not addr.bo.handle or p['buffer_size'] > addr.nbytes:
             raise ValueError('invalid XDNA direct buffer view')
-          if (addr.bo.address+addr.offset)%4 == 0:
+          if (addr.bo.address+addr.offset+offset)%4 == 0:
             bos.append(addr.bo)
-            views.append((addr.offset,size))
+            views.append((addr.offset+offset,size))
             continue
         # Imported host storage and halfword-aligned views need an aligned driver BO.
         # Copy fresh input bytes on every invocation, including replay.
         storage = self.dev.allocator.alloc(size)
         temps.callback(self.dev.allocator.free,storage,size)
-        if p['write']: copy_out.append((addr,storage.buf,size))
-        if not p['write'] or (inplace and role==0): ctypes.memmove(storage.buf,addr,size)
+        if p['write']: copy_out.append((addr+offset,storage.buf,size))
+        if not p['write'] or (inplace and role==0): ctypes.memmove(storage.buf,addr+offset,size)
         bos.append(storage.meta)
         views.append((0,size))
       if inplace:

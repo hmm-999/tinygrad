@@ -210,6 +210,23 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_pointwise_dma(self):
+    import numpy as np
+    from tinygrad import Context, Device, Tensor
+    count = 6144
+    data = np.random.default_rng(691).integers(-32768,32768,count+64,dtype=np.int16)
+    src = Tensor(data.copy(),device='XDNA').realize()
+    dst = Tensor(np.full(count+32,123456,np.int32),device='XDNA').realize()
+    raw = Device['XDNA'].raw
+    with Context(XDNA_POINTWISE=1), patch.object(raw,'run',wraps=raw.run) as submit:
+      dst[16:-16].assign(src[32:-32].cast(dtypes.int32)*3+7).realize()
+    self.assertEqual(submit.call_count,1)
+    self.assertEqual(submit.call_args.kwargs['views'],[(64,count*2),(64,count*4)])
+    expected = np.full(count+32,123456,np.int32)
+    expected[16:-16] = data[32:-32].astype(np.int32)*3+7
+    np.testing.assert_array_equal(dst.numpy(),expected)
+    np.testing.assert_array_equal(src.numpy(),data)
+
   def check_segmented_row_pack(self):
     import numpy as np
     from tinygrad import Device, Tensor
@@ -600,6 +617,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_packed_q4k()
     self.check_packed_q8()
     self.check_gated_delta()
+    self.check_pointwise_dma()
     self.check_segmented_row_pack()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))

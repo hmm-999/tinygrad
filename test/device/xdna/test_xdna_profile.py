@@ -43,7 +43,7 @@ class TestXDNAProfile(unittest.TestCase):
       self.assertIs(self.raw.run([sentinel],timeout_ms=123),sentinel)
       self.now += 4
       return sentinel
-    categories = ('gemm','matvec','q4k_gemv','q8_gemv','gated_delta','gather','window','generic')
+    categories = ('gemm','matvec','q4k_gemv','q8_gemv','gated_delta','pointwise','gather','window','generic')
     with patch.object(XDNAProgram,'__call__',call), patch.object(XDNA,'load',load), patch.object(XDNA,'run',run):
       profile = XDNAProfile(self.path,{'context_cache':2})
       with contextlib.redirect_stdout(io.StringIO()), profile.phase('prefill',input_tokens=17):

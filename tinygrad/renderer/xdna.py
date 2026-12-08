@@ -8,7 +8,8 @@ from tinygrad.renderer.xdna_gemm import direct_gemm_eligible, MAX_GEMM_BATCH, ma
 from tinygrad.renderer.xdna_matvec import match_matvec
 from tinygrad.renderer.xdna_direct import render_direct_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
-from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, row_address, window_plan
+from tinygrad.renderer.xdna_pointwise import match_pointwise, validate_pointwise
+from tinygrad.renderer.xdna_window import affine_batch_window, difference_bounds, normalize_index, row_address, window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -164,8 +165,14 @@ class XDNACompiler(Compiler):
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
       layout = spec.get('gemm',spec.get('window',{}))
-      design = spec.pop('design') if 'design' in spec else \
-        tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),layout.get('compute_tiles',1))
+      if 'pointwise' in spec:
+        validate_pointwise({k:v for k,v in spec.items() if k!='source'})
+        g,ps = spec['pointwise'],spec['params']
+        inp,out = (ps[i]['itemsize'] for i in g['roles'])
+        design = tile_program(g['chunk']*inp,g['trips']//g['chunk'],g['chunk']*out,g['compute_tiles'])
+      else:
+        design = spec.pop('design') if 'design' in spec else \
+          tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),layout.get('compute_tiles',1))
       (root/'design.mlir').write_text(design)
       commands = [
         [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',
@@ -189,6 +196,7 @@ class XDNACompiler(Compiler):
       return b'XDNA\x01' + struct.pack('<III', len(meta), len(pdi), len(insts)) + meta + pdi + insts
 
 class XDNARenderer(ClangRenderer):
+  pointwise:tuple[UOp,dict]|None = None
   packed_args = False
   supports_float4 = False
   has_shared = False
@@ -234,12 +242,19 @@ class XDNARenderer(ClangRenderer):
     if XDNA_MATVEC and total > MAX_PACKET_BYTES and (mv:=match_matvec(uops)) is not None:
       return render_fp32_gemm(mv,(1,*mv['matvec']['shape'][1:]))
     self.tiling, self.windowing = None, None
+    self.pointwise = match_pointwise(uops) if total>MAX_PACKET_BYTES else None
+    if self.pointwise: return super().render(uops)
     if total > MAX_PACKET_BYTES:
       try: self.tiling = affine_tiles(uops)
       except NotImplementedError: self.windowing = window_plan(uops)
+      else:
+        self.windowing = affine_batch_window(uops,self.tiling)
+        if self.windowing: self.tiling = None
     return super().render(uops)
 
   def render_range(self, x:UOp):
+    if self.pointwise and x is self.pointwise[0]:
+      return f"for (int {self[x]} = 0; {self[x]} < {self.pointwise[1]['pointwise']['chunk']}; {self[x]}++) {{"
     if self.windowing and x in self.windowing[0]:
       i,n = self.windowing[0].index(x),len(self.windowing[0])
       return f'for (int {self[x]} = tg_window[{i}]; {self[x]} < tg_window[{n+i}]; {self[x]}++) {{'
@@ -247,6 +262,7 @@ class XDNARenderer(ClangRenderer):
     return None
 
   def render_index(self, x:UOp, buf:UOp, idx:UOp):
+    if self.pointwise: return f'({self[buf]}+{self[self.pointwise[0]]})'
     if self.windowing and buf in self.windowing[1] and buf.addrspace != AddrSpace.ALU:
       p = self.windowing[1].index(buf)
       param = self.windowing[2]['params'][p]
@@ -319,12 +335,21 @@ static inline unsigned short tg_float_to_bf16(float x) {
   return v.f;
 }
 '''+source
+    if self.pointwise:
+      _,meta = self.pointwise
+      roles = meta['pointwise']['roles']
+      args = [f"({self.render_dtype(u.dtype)}*){'in' if u.arg.slot==roles[0] else 'out'}" for _,(u,_) in bufs]
+      source += f"\nvoid tinygrad_kernel(const unsigned char *in, unsigned char *out) {{ {function_name}({', '.join(args)}); }}\n"
+      return json.dumps({**meta,'source':source},sort_keys=True)
     if self.windowing:
       axes,params,meta = self.windowing
-      if [p for _,(p,_) in bufs] != params: raise NotImplementedError('XDNA window parameter order mismatch')
       count = 2*len(axes)+len(params)
-      call_args = [f'*({cast})' if p['scalar'] else cast for u,p in zip(params,meta['params'])
-                   for cast in [f'({self.render_dtype(u.dtype)}*)(out+{p["offset"]})']]
+      # The C signature follows declaration order. DMA metadata follows TinyELF slot order.
+      call_args = []
+      for _,(u,_) in bufs:
+        p = meta['params'][params.index(u)]
+        cast = f'({self.render_dtype(u.dtype)}*)(out+{p["offset"]})'
+        call_args.append(f'*({cast})' if p['scalar'] else cast)
       source = f'static int tg_window[{count}];\n'+source
       source += f'''\nvoid tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
   for (unsigned int i=0; i<{count}; i++) tg_window[i]=((const int*)in)[i];

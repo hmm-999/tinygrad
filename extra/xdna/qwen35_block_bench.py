@@ -29,10 +29,18 @@ def check_step(block,actual,reference):
 def audit(run, *, packed_projections=12, recurrent_updates=2):
   from tinygrad.runtime.ops_xdna import XDNAProgram
   raw = Device['XDNA'].raw
-  original,submit = XDNAProgram.__call__,raw.run
+  original,submit,load = XDNAProgram.__call__,raw.run,raw.load
   programs,submissions,wall = Counter(),Counter(),Counter()
   by_name = {}
   count = 0
+  hits,misses,load_s = 0,0,0.0
+  def load_context(pdi,instructions,columns=1):
+    nonlocal hits,misses,load_s
+    if (pdi,instructions,columns) in raw.contexts: hits += 1
+    else: misses += 1
+    begin = time.perf_counter()
+    load(pdi,instructions,columns)
+    load_s += time.perf_counter()-begin
   def counted(*args,**kwargs):
     nonlocal count
     count += 1
@@ -40,7 +48,7 @@ def audit(run, *, packed_projections=12, recurrent_updates=2):
   def program(p,*args,**kwargs):
     start,begin = count,time.perf_counter()
     ret = original(p,*args,**kwargs)
-    category = next((k for k in ('q4k_gemv','gated_delta','gemm','matvec','window','gather') if k in p.meta),'generic')
+    category = next((k for k in ('q4k_gemv','gated_delta','gemm','matvec','pointwise','window','gather') if k in p.meta),'generic')
     programs[category] += 1
     submissions[category] += count-start
     elapsed = time.perf_counter()-begin
@@ -50,14 +58,15 @@ def audit(run, *, packed_projections=12, recurrent_updates=2):
     stats['submits'] += count-start
     stats['wall_s'] += elapsed
     return ret
-  with patch.object(raw,'run',counted),patch.object(XDNAProgram,'__call__',program): run()
+  with patch.object(raw,'run',counted),patch.object(raw,'load',load_context),patch.object(XDNAProgram,'__call__',program): run()
   if programs['q4k_gemv']!=packed_projections or submissions['q4k_gemv']!=packed_projections:
     raise AssertionError(f'expected {packed_projections} packed projections, got {submissions}')
   expected_delta = recurrent_updates if getenv('XDNA_GATED_DELTA',1) else 0
   if programs['gated_delta']!=expected_delta or submissions['gated_delta']!=expected_delta:
     raise AssertionError(f'expected {expected_delta} fused state updates, got {submissions}')
   return {'program_calls':dict(programs),'raw_submissions':dict(submissions),'audited_program_wall_s':dict(wall),
-          'total_submissions':count,'context_cache_capacity':raw.context_cache,'program_details':by_name}
+          'total_submissions':count,'context_cache_capacity':raw.context_cache,'context_cache_audit':{'hits':hits,'misses':misses,'load_s':load_s},
+          'program_details':by_name}
 
 def main():
   parser = argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)

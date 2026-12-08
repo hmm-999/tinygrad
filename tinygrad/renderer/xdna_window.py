@@ -1,10 +1,37 @@
 """Bounded staging for nested independent loops and symbolic buffer offsets."""
 import functools, itertools, math
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, getenv, prod, round_up
+from tinygrad.helpers import XDNA_AFFINE_BATCH, ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 MAX_WINDOW_BATCH = 16
+
+def affine_batch_window(uops:list[UOp], tiling):
+  """Reuse a proven single-lane affine layout when consecutive packets can run together."""
+  axis,trips,chunk,windows = tiling
+  if (not XDNA_AFFINE_BATCH or chunk>=trips or len(windows)>16 or sum(u.op is Ops.RANGE for u in uops)!=1 or
+      any(u.op in (Ops.BUFFER,Ops.SPECIAL,Ops.BARRIER) for u in uops)): return None
+  items = sorted(windows,key=lambda p:p.arg.slot)
+  written = {u.src[0].buf_uop for u in uops if u.op is Ops.STORE}
+  offset,params = round_up(4*(3+len(items)),64),[]
+  for p in items:
+    start,stride,span = windows[p]
+    width,capacity = p.dtype.itemsize,p.max_numel()*p.dtype.itemsize
+    if (p.addrspace!=AddrSpace.GLOBAL or stride!=width or span!=width or width not in (1,2,4,8) or
+        start<0 or start%width or start+trips*width>capacity or capacity>=2**31): return None
+    base = ['axis',0] if start==0 else ['add',['axis',0],start//width]
+    params.append({'offset':offset,'size':chunk*width,'buffer_size':capacity,'scalar':False,'write':p in written,
+                   'base':base,'itemsize':width,'step':1,'bounds':None})
+    offset += round_up(chunk*width,64)
+  if offset>16384: return None
+  batch = min(MAX_WINDOW_BATCH,ceildiv(trips,chunk))
+  window = {'axes':[trips],'chunk':chunk}
+  if not getenv('XDNA_SINGLE_TILE',0):
+    window['compute_tiles'] = 2
+    batch = round_up(batch,2)  # Unused slots have active=0, including a partial final batch.
+  meta = {'window':window,'params':params,'size':offset,'batch':batch}
+  validate_window(meta)
+  return [axis],items,meta
 
 def normalize_index(index:UOp) -> UOp:
   """Cancel reshape divisions using RANGE bounds, including symbolic lengths."""
@@ -221,9 +248,18 @@ def validate_window(meta):
     if (any(not 0<=lo<hi<=width or start+b+lo<0 or (end+b+hi)*p['itemsize']>p['buffer_size'] for b,lo,hi in spans) or
         any(b>=c or b+h>=c+l for (b,_,h),(c,l,_) in zip(spans,spans[1:])) or p['size']!=sum(hi-lo for _,lo,hi in spans)*p['itemsize']):
       raise ValueError('invalid XDNA read-only row segment bounds')
-  if 'compute_tiles' in w and (type(w['compute_tiles']) is not int or w['compute_tiles']!=2 or
-                               meta['batch']!=MAX_WINDOW_BATCH or not any('segments' in p for p in params)):
-    raise ValueError('invalid XDNA window compute tiles')
+  if 'compute_tiles' in w:
+    segmented = meta['batch']==MAX_WINDOW_BATCH and any('segments' in p for p in params)
+    def stream(p):
+      base = p['base']
+      if base==['axis',0]: start = 0
+      elif isinstance(base,list) and len(base)==3 and base[:2]==['add',['axis',0]] and type(base[2]) is int: start = base[2]
+      else: return False
+      return (p['step']==1 and not p['scalar'] and p['size']==w['chunk']*p['itemsize'] and start>=0 and
+              (start+w['axes'][0])*p['itemsize']<=p['buffer_size'])
+    streamed = len(axes)==1 and type(w['axes'][0]) is int and all(stream(p) for p in params)
+    if type(w['compute_tiles']) is not int or w['compute_tiles']!=2 or meta['batch']%2 or not (segmented or streamed):
+      raise ValueError('invalid XDNA window compute tiles')
 
 def window_steps(meta, args):
   for arg,p in zip(args,meta['params']):
@@ -241,7 +277,7 @@ def window_steps(meta, args):
 
 def window_plan(uops:list[UOp]):
   from tinygrad.renderer.xdna import affine_stride
-  params,ranges = [u for u in uops if u.op is Ops.PARAM],[u for u in uops if u.op is Ops.RANGE]
+  params,ranges = sorted((u for u in uops if u.op is Ops.PARAM),key=lambda p:p.arg.slot),[u for u in uops if u.op is Ops.RANGE]
   if not params or len(params) > 16: raise NotImplementedError('XDNA window tiling needs bounded parameters')
   if any(r.dtype != dtypes.int32 or not 0 <= r.src[0].vmin <= r.src[0].vmax < 2**31 for r in ranges):
     raise NotImplementedError('XDNA window loops must have nonnegative int32 bounds')
