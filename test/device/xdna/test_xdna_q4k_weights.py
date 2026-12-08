@@ -1,6 +1,7 @@
-import math, pathlib, struct, tempfile, unittest
+import hashlib, math, pathlib, struct, tempfile, unittest
 import numpy as np
-from extra.xdna.q4k_weights import _q8_input, decode_q4k, load_qwen35_qkv_input
+from extra.xdna.q4k_weights import _q8_input, _qwen35_tiles, decode_q4k, load_qwen35_qkv_input
+from tinygrad import Tensor
 
 class TestXDNAQ4KWeights(unittest.TestCase):
   def test_decode_across_group_and_tile_boundaries(self):
@@ -29,6 +30,17 @@ class TestXDNAQ4KWeights(unittest.TestCase):
   def test_reject_incompatible_packing(self):
     for a in (np.empty((4736,),np.uint8),np.empty((1,1,5120),np.uint8),np.empty((1,1,4736),np.int32)):
       with self.assertRaises(ValueError): decode_q4k(a)
+
+  def test_checkpoint_tiles_validate_grid_and_content(self):
+    tile_bytes = np.random.default_rng(2).integers(-128,128,(1,3,4736),dtype=np.int8)
+    weight = Tensor(tile_bytes,device='CPU')
+    digest = hashlib.sha256(tile_bytes).hexdigest()
+    checked = _qwen35_tiles(weight,digest,(1,3))
+    np.testing.assert_array_equal(checked,tile_bytes.view(np.uint8))
+    self.assertFalse(checked.flags.writeable)
+    # Transposing the grid preserves the byte count, but would interchange input and output blocks.
+    with self.assertRaisesRegex(ValueError,'layout'): _qwen35_tiles(weight,digest,(3,1))
+    with self.assertRaisesRegex(ValueError,'digest'): _qwen35_tiles(weight,'0'*64,(1,3))
 
   def test_token_embedding_and_first_norm(self):
     # An independent scalar packing of two Q8 tiles with varying signed codes and gains.

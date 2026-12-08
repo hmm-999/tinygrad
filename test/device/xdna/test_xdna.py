@@ -223,8 +223,21 @@ class TestXDNAHardware(unittest.TestCase):
     x = np.zeros(2048,dtype=np.float32)
     x[[0,255,256,1023,2047]] = [1,-1,2,-2,1]
     expected = decode_q4k(tiles).astype(np.float64) @ x.astype(np.float64)
-    result = q4k_gemv(Tensor(x,device='XDNA'),Tensor(tiles,device='XDNA')).numpy()
+    weights = Tensor(tiles,device='XDNA').realize()
+    result = q4k_gemv(Tensor(x,device='XDNA'),weights).numpy()
     np.testing.assert_array_equal(result,expected)
+    # Force the scalar range guard in every K chunk, once via activation and once via BF16 scale.
+    for extreme_input in (True,False):
+      x = rng.standard_normal(2048,dtype=np.float32)
+      if extreme_input: x[::256] = 2.0**25
+      else:
+        tiles[...,4608:4672].view('<u2')[...,0] = 0x2e80
+        weights = Tensor(tiles.copy(),device='XDNA').realize()
+      a = Tensor(x,device='XDNA')
+      scalar = q4k_gemv(a,weights,implementation='scalar').numpy()
+      vector = q4k_gemv(a,weights,implementation='vector').numpy()
+      self.assertTrue(np.isfinite(scalar).all())
+      np.testing.assert_array_equal(vector,scalar)
 
   def check_direct_gemm_views(self):
     import numpy as np

@@ -1,8 +1,8 @@
 """One-column decode, sharding adjacent output row groups and preserving each row's K order."""
 
 def q4k_core_count(n:int, k:int, cores:int|None=None) -> int:
-  if type(n) is not int or type(k) is not int or k != 2048 or n%32 or not 32 <= n <= 6144:
-    raise ValueError("XDNA Q4_K GEMV requires K=2048 and 32..6144 output channels in groups of 32")
+  if type(n) is not int or type(k) is not int or k not in (2048,6144) or n%32 or not 32 <= n <= (6144 if k==2048 else 2048):
+    raise ValueError("XDNA Q4_K GEMV supports K=2048 up to N=6144 or K=6144 up to N=2048, in groups of 32 outputs")
   if cores is None: return 4 if n%128 == 0 else 1
   if type(cores) is not int or cores not in (1,4) or n%(32*cores):
     raise ValueError("XDNA Q4_K GEMV requires one or four cores and equal groups of 32 rows per core")
@@ -17,6 +17,8 @@ def q4k_design(n:int, k:int, cores:int|None=None) -> str:
   weights,result = f'memref<{weight_words}xi32>',f'memref<{n}xf32>'
   core_names = [f'%core{i}' for i in range(cores)]
   declarations = [f'    {core} = aie.tile(0, {2+i})' for i,core in enumerate(core_names)]
+  # With K=6144 the 24 KiB activation spans two adjacent SRAM banks. Each core
+  # keeps it for all its output rows, alongside separate ping-pong weight buffers.
   fifos = [f'    aie.objectfifo @activation(%shim, {{{", ".join(core_names)}}}, 1 : i32) : !aie.objectfifo<{a}>']
   if cores > 1:
     declarations.append('    %mem = aie.tile(0, 1)')

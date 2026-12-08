@@ -48,7 +48,7 @@ packages = [
 [tool.setuptools.package-data]
 tinygrad = ["py.typed"]
 "tinygrad.llm" = ["chat.html", "kernels/*.uir"]
-"tinygrad.runtime.support" = ["xdna_q4k.cpp"]
+"tinygrad.runtime.support" = ["xdna_q4k.cpp", "xdna_q4k_vector.cpp"]
 "tinygrad.viz" = ["index.html", "assets/**/*", "js/*"]
 
 

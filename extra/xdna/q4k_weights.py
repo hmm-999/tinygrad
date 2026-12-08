@@ -12,12 +12,16 @@ from tinygrad.nn.state import safe_load
 
 QWEN35_UP_NAME = 'model.layers.0.mlp.up_proj.weight'
 QWEN35_UP_SHA256 = 'fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3'
+QWEN35_GATE_NAME = 'model.layers.0.mlp.gate_proj.weight'
+QWEN35_GATE_SHA256 = '1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3'
+QWEN35_DOWN_NAME = 'model.layers.0.mlp.down_proj.weight'
+QWEN35_DOWN_SHA256 = '574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0'
 QWEN35_QKV_NAME = 'model.layers.0.linear_attn.qkv_proj.weight'
 QWEN35_QKV_SHA256 = '7d5d752373767e6aed5f176aec922ef86781d89ca35226e227fa1cdabd6eab6f'
 QWEN35_FILE_SHA256 = 'cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2'
 
-def _qwen35_tiles(weight:Tensor, digest:str) -> np.ndarray:
-  if weight.shape != (192,8,4736) or weight.dtype != dtypes.int8: raise ValueError('unexpected Qwen3.5-2B projection layout')
+def _qwen35_tiles(weight:Tensor, digest:str, tile_grid:tuple[int,int]) -> np.ndarray:
+  if weight.shape != (*tile_grid,4736) or weight.dtype != dtypes.int8: raise ValueError('unexpected Qwen3.5-2B projection layout')
   tiles = weight.to('CPU').numpy().view(np.uint8)
   if hashlib.sha256(tiles).hexdigest() != digest: raise ValueError('Qwen3.5-2B projection digest mismatch')
   tiles.setflags(write=False)
@@ -25,7 +29,13 @@ def _qwen35_tiles(weight:Tensor, digest:str) -> np.ndarray:
 
 def load_qwen35_up(path:pathlib.Path) -> np.ndarray:
   """Read the exact Qwen3.5-2B projection used in the FLM benchmark."""
-  return _qwen35_tiles(safe_load(path)[QWEN35_UP_NAME], QWEN35_UP_SHA256)
+  return _qwen35_tiles(safe_load(path)[QWEN35_UP_NAME],QWEN35_UP_SHA256,(192,8))
+
+def load_qwen35_gate(path:pathlib.Path) -> np.ndarray:
+  return _qwen35_tiles(safe_load(path)[QWEN35_GATE_NAME],QWEN35_GATE_SHA256,(192,8))
+
+def load_qwen35_down(path:pathlib.Path) -> np.ndarray:
+  return _qwen35_tiles(safe_load(path)[QWEN35_DOWN_NAME],QWEN35_DOWN_SHA256,(64,24))
 
 def _bf16_rne(values:np.ndarray) -> np.ndarray:
   bits = values.astype(np.float32,copy=False).view(np.uint32)
@@ -52,7 +62,7 @@ def load_qwen35_qkv_input(path:pathlib.Path, token_id:int) -> tuple[np.ndarray,n
   with path.open('rb') as f:
     if hashlib.file_digest(f,'sha256').hexdigest() != QWEN35_FILE_SHA256: raise ValueError('Qwen3.5-2B checkpoint digest mismatch')
   weights = safe_load(path)
-  tiles = _qwen35_tiles(weights[QWEN35_QKV_NAME], QWEN35_QKV_SHA256)
+  tiles = _qwen35_tiles(weights[QWEN35_QKV_NAME],QWEN35_QKV_SHA256,(192,8))
   head, norm = weights['lm_head.weight'], weights['model.layers.0.input_layernorm.weight']
   if head.shape != (7760,8,8704) or head.dtype != dtypes.int8 or norm.shape != (2048,) or norm.dtype != dtypes.bfloat16:
     raise ValueError('unexpected Qwen3.5-2B embedding or first norm layout')

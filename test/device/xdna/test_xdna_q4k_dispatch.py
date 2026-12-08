@@ -49,7 +49,9 @@ class TestXDNAQ4KDispatch(unittest.TestCase):
 
   def test_format_bounds_and_metadata(self):
     valid = q4k_metadata(32,2048)
-    for dims in ([31,2048],[6176,2048],[32,1792],[32.0,2048]):
+    validate_q4k({k:v for k,v in valid.items() if k != 'implementation'})  # Previously cached scalar executables.
+    with self.assertRaisesRegex(ValueError,'implementation'): validate_q4k({**valid,'implementation':'unknown'})
+    for dims in ([31,2048],[6176,2048],[2080,6144],[32,1792],[32.0,2048]):
       with self.subTest(dims=dims), self.assertRaises(ValueError): validate_q4k({**valid,'q4k_gemv':dims})
     for cores in (4,2,True,None):
       with self.subTest(cores=cores), self.assertRaises(ValueError): validate_q4k({**valid,'cores':cores})
@@ -60,13 +62,26 @@ class TestXDNAQ4KDispatch(unittest.TestCase):
       x = Tensor.empty(2048,device='XDNA')
       for ty,shape in [(dtypes.int8,(1,8,4736)),(dtypes.uint8,(1,8,4608)),(dtypes.uint8,(193,8,4736))]:
         with self.subTest(ty=ty,shape=shape), self.assertRaises(ValueError): q4k_gemv(x,Tensor.empty(*shape,device='XDNA',dtype=ty))
+      w = Tensor.empty(4,8,4736,device='XDNA',dtype=dtypes.uint8)
+      with self.assertRaisesRegex(ValueError,'implementation'): q4k_gemv(x,w,implementation='unknown')
+      with self.assertRaisesRegex(ValueError,'packed tiles'): q4k_gemv(Tensor.empty(6144,device='XDNA'),w)
+
+  @Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0)
+  def test_down_program_binds_requested_implementation(self):
+    x = Tensor.empty(6144,device='XDNA')
+    w = Tensor.empty(64,24,4736,device='XDNA',dtype=dtypes.uint8)
+    for implementation in ('scalar','vector'):
+      call, = q4k_gemv(x,w,implementation=implementation).schedule_linear().src
+      spec = json.loads(call.body.src[2].arg)
+      self.assertEqual((spec['implementation'],spec['q4k_gemv'],spec['cores']),(implementation,[2048,6144],4))
+      self.assertEqual('q4k_accumulate_scalar' in spec['source'],implementation == 'vector')
 
   def test_four_core_shim_splits_in_checkpoint_order(self):
-    for n in (128,6144):
-      design = q4k_design(n,2048)
-      self.assertEqual(design,q4k_design(n,2048,4))
+    for n,k in ((128,2048),(6144,2048),(2048,6144)):
+      design = q4k_design(n,k)
+      self.assertEqual(design,q4k_design(n,k,4))
       self.assertEqual(design.count('aie.core('),4)
-      self.assertEqual(q4k_design(n,2048,1).count('aie.core('),1)
+      self.assertEqual(q4k_design(n,k,1).count('aie.core('),1)
       self.assertIn('([] [0, 1184, 2368, 3552])',design)
       self.assertIn('([0, 32, 64, 96] [])',design)
       # Expand each four-dimensional shim transfer into contiguous
@@ -76,7 +91,7 @@ class TestXDNAQ4KDispatch(unittest.TestCase):
       for row,(offset,sizes,strides) in enumerate(transfers):
         chunks,cores,parts,words = map(int,sizes.split(','))
         sk,sn,sh,sw = map(int,strides.split(','))
-        self.assertEqual((chunks,cores,parts,words,sw),(8,4,2,592,1))
+        self.assertEqual((chunks,cores,parts,words,sw),(k//256,4,2,592,1))
         for core in range(cores):
           for q in range(chunks):
             base = ((row*cores + core)*chunks + q)*1184
