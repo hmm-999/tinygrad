@@ -10,6 +10,8 @@ The fork executed two real Q4_K weight tensors from FLM's installed Qwen3.5-2B c
 
 Each result includes synchronous TinyJit replay and FP32 readback. The benchmark audited one driver submission binding the original activation, packed weights and output buffer. One-core and four-core MLP outputs were bit-identical on all 6,144 channels. A one-hot input returned the corresponding weight column exactly. Editing a nibble pair in the same device allocation changed the expected outputs. Compilation, model loading, audits and the FP64 CPU oracle ran outside the five timed replays. [Samples and input/output hashes](xdna-qwen35-projections.json) · [Benchmark](../extra/xdna/q4k_projection_bench.py)
 
+The vector kernel and complete feed-forward block were subsequently measured on the same checkpoint. The commands below select the scalar implementation to reproduce this first measurement. [Vector and full-MLP results](xdna-qwen35-mlp.md)
+
 ## Packed weights and scheduling
 
 Each matrix contains 12,582,912 weights in 7,274,496 bytes. A 4,736-byte tile contains 32 output channels by 256 input features. The converter stores four-bit codes plus per-group byte factors and two per-row BF16 factors. One factor already includes the sign of the offset. The scalar core reconstructs 16 FP32 weight values per group, multiplies by the FP32 activation and accumulates in feature order. The full MLP weight tensor matched the pinned vendor reference after its BF16 output rounding. Our numerical oracle retains the FP32 decoded values and accumulates on CPU in FP64. [CPU decoder](../extra/xdna/q4k_weights.py) · [Tile kernel](../tinygrad/runtime/support/xdna_q4k.cpp) · [Pinned FLM packer](https://github.com/ROCm/FastFlowLM/blob/7ad6ebdabff0464e4bb6ff3b6c5bf964bf0f65a4/flm-dev-kit/FLM_Q4NX_Converter/q4nx/model_converter.py)
@@ -33,9 +35,9 @@ For that one activation, evaluating the stored BF16 and FLM four-bit weight matr
 From the pinned Nix shell, run these commands on the Ryzen AI 5 340 with the installed Qwen3.5-2B FLM checkpoint. The default model path is `$HOME/.config/flm/models/Qwen3.5-2B-NPU2/model.q4nx`.
 
 ```sh
-python -m extra.xdna.q4k_projection_bench --cores 1 --output /tmp/qwen-up-one.json
-python -m extra.xdna.q4k_projection_bench --cores 4 --output /tmp/qwen-up-four.json
-python -m extra.xdna.q4k_projection_bench --projection qkv --output /tmp/qwen-qkv.json
+python -m extra.xdna.q4k_projection_bench --implementation scalar --cores 1 --output /tmp/qwen-up-one.json
+python -m extra.xdna.q4k_projection_bench --implementation scalar --cores 4 --output /tmp/qwen-up-four.json
+python -m extra.xdna.q4k_projection_bench --implementation scalar --projection qkv --output /tmp/qwen-qkv.json
 python -m extra.xdna.direct_gemm_bench --case qwen35_up --case qwen35_up_residual --pairs 5 --output /tmp/qwen-bf16-control.json
 ```
 

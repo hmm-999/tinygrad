@@ -1,0 +1,409 @@
+{
+  "device": "AMD Ryzen AI 5 340 AIE2P",
+  "final_code": "4ee8e40e6",
+  "general_vector_code": "7dc04ff4c",
+  "original_scalar_code": "15adc1701",
+  "flm_checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+  "timing": "warm synchronous TinyJit replay and final FP32 readback; CPU references, 3 warmups and driver audits excluded",
+  "accuracy": "CPU FP64 reference using decoded FP32 weights and FP64 nonlinear activation for MLP, rtol=atol=0.0002",
+  "vector_pooled_medians_s": {
+    "2": 0.03095066300375038,
+    "3": 0.027229671999521088
+  },
+  "runs": {
+    "up-scalar": {
+      "tensor": "model.layers.0.mlp.up_proj.weight",
+      "shape_nk": [
+        6144,
+        2048
+      ],
+      "cores": 4,
+      "input": "seeded FP32, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_bytes": 7274496,
+      "packed_sha256": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+      "output_sha256": "7c9cb25a279fdbb29a4fedd587e6f1fdddd87f30d19c05793a5495979d443a7b",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.39388171000609873,
+        0.3938233900043997,
+        0.3934743339996203,
+        0.39303092200134415,
+        0.3931425519986078
+      ],
+      "median_s": 0.3934743339996203,
+      "max_abs_errors": {
+        "audited": 2.0910993538958422e-06,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "up-vector": {
+      "tensor": "model.layers.0.mlp.up_proj.weight",
+      "shape_nk": [
+        6144,
+        2048
+      ],
+      "cores": 4,
+      "implementation": "vector",
+      "input": "seeded FP32, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_bytes": 7274496,
+      "packed_sha256": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+      "output_sha256": "21068ccc136266552eae4ff056e003cb64e22bf457d8ccb3ad6f0c8011385b18",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.006469524996646214,
+        0.006474453999544494,
+        0.006387516994436737,
+        0.006303173999185674,
+        0.006245238000701647
+      ],
+      "median_s": 0.006387516994436737,
+      "max_abs_errors": {
+        "audited": 2.0910993538958422e-06,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "up-final": {
+      "tensor": "model.layers.0.mlp.up_proj.weight",
+      "shape_nk": [
+        6144,
+        2048
+      ],
+      "cores": 4,
+      "implementation": "vector",
+      "input": "seeded FP32, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_bytes": 7274496,
+      "packed_sha256": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+      "output_sha256": "21068ccc136266552eae4ff056e003cb64e22bf457d8ccb3ad6f0c8011385b18",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.006782643999031279,
+        0.006841622001957148,
+        0.006469902000389993,
+        0.006594008998945355,
+        0.006625558002269827
+      ],
+      "median_s": 0.006625558002269827,
+      "max_abs_errors": {
+        "audited": 2.0910993538958422e-06,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "down-scalar": {
+      "tensor": "model.layers.0.mlp.down_proj.weight",
+      "shape_nk": [
+        2048,
+        6144
+      ],
+      "cores": 4,
+      "implementation": "scalar",
+      "input": "seeded FP32, seed 42",
+      "input_sha256": "bad39694b40b4e42537ac2bde2b09b748bf4dd1ef153bfe6faae4f4925de6e5c",
+      "packed_bytes": 7274496,
+      "packed_sha256": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0",
+      "output_sha256": "addb07e479b1e576c5a7bb874363d978fc06a4a053a86acab8cd53eccef1a328",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.3933136409978033,
+        0.3939294410010916,
+        0.3935063869939768,
+        0.3933882139972411,
+        0.3935507839996717
+      ],
+      "median_s": 0.3935063869939768,
+      "max_abs_errors": {
+        "audited": 7.463089885861862e-06,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "down-final": {
+      "tensor": "model.layers.0.mlp.down_proj.weight",
+      "shape_nk": [
+        2048,
+        6144
+      ],
+      "cores": 4,
+      "implementation": "vector",
+      "input": "seeded FP32, seed 42",
+      "input_sha256": "bad39694b40b4e42537ac2bde2b09b748bf4dd1ef153bfe6faae4f4925de6e5c",
+      "packed_bytes": 7274496,
+      "packed_sha256": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0",
+      "output_sha256": "2bda36b13115b4102c97514690cdb7fe3e49f265eb2e974a317cc07c708e21a0",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.0065558409987716,
+        0.006451890003518201,
+        0.007257072000356857,
+        0.007138575994758867,
+        0.00756215000001248
+      ],
+      "median_s": 0.007138575994758867,
+      "max_abs_errors": {
+        "audited": 7.701508464963425e-06,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "qkv-general": {
+      "tensor": "model.layers.0.linear_attn.qkv_proj.weight",
+      "shape_nk": [
+        6144,
+        2048
+      ],
+      "cores": 4,
+      "implementation": "vector",
+      "input": "token 248045 (<|im_start|>), CPU reconstructed input RMSNorm, BF16 widened to FP32",
+      "input_sha256": "439f6e4672fddc0dff0b4814eff6c07d1421bdc690b1c09801b7562a4e9fb8a5",
+      "packed_bytes": 7274496,
+      "packed_sha256": "7d5d752373767e6aed5f176aec922ef86781d89ca35226e227fa1cdabd6eab6f",
+      "output_sha256": "486ac6bcf87b97143e332673573816939205b516d6e800dab1af8d1db880f294",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.006410289999621455,
+        0.006365549001202453,
+        0.006335304002277553,
+        0.006305750001047272,
+        0.0063273190025938675
+      ],
+      "median_s": 0.006335304002277553,
+      "max_abs_errors": {
+        "audited": 1.1916330549865961e-05,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "qkv-final": {
+      "tensor": "model.layers.0.linear_attn.qkv_proj.weight",
+      "shape_nk": [
+        6144,
+        2048
+      ],
+      "cores": 4,
+      "implementation": "vector",
+      "input": "token 248045 (<|im_start|>), CPU reconstructed input RMSNorm, BF16 widened to FP32",
+      "input_sha256": "439f6e4672fddc0dff0b4814eff6c07d1421bdc690b1c09801b7562a4e9fb8a5",
+      "packed_bytes": 7274496,
+      "packed_sha256": "7d5d752373767e6aed5f176aec922ef86781d89ca35226e227fa1cdabd6eab6f",
+      "output_sha256": "486ac6bcf87b97143e332673573816939205b516d6e800dab1af8d1db880f294",
+      "submissions_per_replay": 1,
+      "wall_s": [
+        0.0048953520017676055,
+        0.004906251000647899,
+        0.004903606997686438,
+        0.004927831003442407,
+        0.004925246998027433
+      ],
+      "median_s": 0.004906251000647899,
+      "max_abs_errors": {
+        "audited": 1.1916330549865961e-05,
+        "impulse": 0.0,
+        "changed_weights": 0.0
+      }
+    },
+    "mlp-scalar-c2": {
+      "implementation": "scalar",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "db999cfe0ddc0bb0be6db1763fa5a12d1214e3d151246b86ee6389ff3f6981de",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 2,
+      "context_cache_misses": 3,
+      "resident_contexts_after_replay": 2,
+      "wall_s": [
+        1.194213987000694,
+        1.193859484999848,
+        1.1923676329970476,
+        1.1940613400001894,
+        1.1942530809974414
+      ],
+      "median_s": 1.1940613400001894,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 8.243409778119215e-07,
+        "audited": 8.243409778119215e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    },
+    "mlp-vector-c2": {
+      "implementation": "vector",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "ead2fab489f2984aa45cbb97e689ce9d08e87e588e50ff9caa4d62cf07759cdd",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 2,
+      "context_cache_misses": 3,
+      "resident_contexts_after_replay": 2,
+      "wall_s": [
+        0.03197363000072073,
+        0.03187676200468559,
+        0.031851206003921106,
+        0.0323287290011649,
+        0.032181248992856126
+      ],
+      "median_s": 0.03197363000072073,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 7.647363330365309e-07,
+        "audited": 7.647363330365309e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    },
+    "mlp-vector-c3": {
+      "implementation": "vector",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "ead2fab489f2984aa45cbb97e689ce9d08e87e588e50ff9caa4d62cf07759cdd",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 3,
+      "context_cache_misses": 0,
+      "resident_contexts_after_replay": 3,
+      "wall_s": [
+        0.02863269099907484,
+        0.02800181700149551,
+        0.02738782199594425,
+        0.02730452999821864,
+        0.02719370699924184
+      ],
+      "median_s": 0.02738782199594425,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 7.647363330365309e-07,
+        "audited": 7.647363330365309e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    },
+    "mlp-vector-c2-repeat": {
+      "implementation": "vector",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "ead2fab489f2984aa45cbb97e689ce9d08e87e588e50ff9caa4d62cf07759cdd",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 2,
+      "context_cache_misses": 3,
+      "resident_contexts_after_replay": 2,
+      "wall_s": [
+        0.029236831003800035,
+        0.029088029004924465,
+        0.03005012000357965,
+        0.02895965399511624,
+        0.029182461999880616
+      ],
+      "median_s": 0.029182461999880616,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 7.647363330365309e-07,
+        "audited": 7.647363330365309e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    },
+    "mlp-vector-c3-repeat": {
+      "implementation": "vector",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "ead2fab489f2984aa45cbb97e689ce9d08e87e588e50ff9caa4d62cf07759cdd",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 3,
+      "context_cache_misses": 0,
+      "resident_contexts_after_replay": 3,
+      "wall_s": [
+        0.02702051900268998,
+        0.02665922699816292,
+        0.026817214995389804,
+        0.027265636999800336,
+        0.026481681001314428
+      ],
+      "median_s": 0.026817214995389804,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 7.647363330365309e-07,
+        "audited": 7.647363330365309e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    },
+    "mlp-wordcheck": {
+      "implementation": "vector",
+      "input": "constructed FP32 input to the MLP, seed 42",
+      "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+      "packed_sha256": {
+        "gate": "1a0cdd5ffaf2721474366c888b49b86580566af5cbd0f82be444ee72a365e3f3",
+        "up": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+        "down": "574b0da236207dc694ce1fe8f888d0fe1ae3c6f872968899303046b6cfb2f3a0"
+      },
+      "output_sha256": "ead2fab489f2984aa45cbb97e689ce9d08e87e588e50ff9caa4d62cf07759cdd",
+      "projection_submissions": 3,
+      "total_submissions": 8,
+      "context_cache_capacity": 2,
+      "context_cache_misses": 3,
+      "resident_contexts_after_replay": 2,
+      "scalar_comparison": {
+        "max_abs_difference": 6.705522537231445e-08,
+        "different_fp32_words": 1744,
+        "total_outputs": 2048,
+        "scalar_output_sha256": "db999cfe0ddc0bb0be6db1763fa5a12d1214e3d151246b86ee6389ff3f6981de"
+      },
+      "wall_s": [
+        0.0309444890008308,
+        0.030493000995193142,
+        0.030519899999490008,
+        0.030750453006476164,
+        0.03167287500400562
+      ],
+      "median_s": 0.030750453006476164,
+      "max_abs_errors": {
+        "gate": 2.6652361961865267e-06,
+        "up": 2.0910993538958422e-06,
+        "silu_gate_times_up": 1.2956433088628927e-06,
+        "down": 7.647363330365309e-07,
+        "audited": 7.647363330365309e-07,
+        "scalar_reference": 8.243409778119215e-07,
+        "changed_input_same_address": 4.726520584363847e-07
+      }
+    }
+  }
+}
