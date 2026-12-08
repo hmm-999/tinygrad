@@ -23,6 +23,19 @@ The published Q4_K_M file mixes 166 Q5_0, 16 Q4_K, 14 Q6_K, 15 Q8_0 and 61 FP32 
 
 Fourteen FP16 block scales across nine Q6_K tensors are subnormal. A host control changed just those scales to signed zero, reproducing a maximum logit difference of 0.697650 against the original checkpoint. Running the XDNA renderer’s generated conversion code on the host changed 250 weights in a block with scale bits `0x8398`. These observations implicate subnormal handling during FP16 scale widening. The two reported maxima summarize separate comparisons against the original CPU run. A regression should compare the dequantized block and then repeat the full-model logit check.
 
+## Linked-list answer check
+
+Using the same model and precision definitions, we asked each model to reverse `2 -> 5 -> 9 -> null` and output only the list. The context limit was 1,024, sampling was greedy, thinking was off, and the reply limit was 24 tokens. Six requests per FLM model included one warm-up and five measured requests, all with zero cached prompt tokens. The saved data includes the literal prompts and each measured request time. [Results](xdna-matched-models.json)
+
+| Checkpoint | Result | Median warm FLM request |
+| --- | --- | ---: |
+| Qwen3-0.6B | BF16 and four-bit tinygrad CPU produced the same 17 IDs including end of turn. Four-bit FLM returned the same visible text, `The reversed list is: 9 -> 5 -> 2 -> null.` The order is correct and the extra words fail the format requirement. Both raw tinygrad NPU runs stopped in prefill with the bounded-shift renderer error. | 0.700 s |
+| Qwen3.5-2B | FLM Q4_K produced exactly `9 -> 5 -> 2 -> null` in all six requests. This model has a different tokenizer and generated 10 tokens. | 0.832 s |
+
+For Qwen3-0.6B, FLM prefills 41 tokens and feeds the four fixed non-thinking suffix IDs during decode. Tinygrad prefills all 45 input IDs. Compare entire requests when using this template. On CPU, the first token `The` had probability 0.470 with BF16 weights and 0.578 with four-bit weights. Both runs chose the same tokens on this prompt. This single example measures ordering and format adherence. A longer, fixed token count is needed for sustained throughput.
+
+To repeat, use the CPU and XDNA commands below with the Qwen3-0.6B files, the string at `.linked_list_model_check["qwen3_0.6b"].tinygrad_rendered_prompt`, fresh reference and output paths, and `--tokens 24`. For FLM use the saved `flm_q4.request` or `flm_q4_k.request` under the respective model with the corresponding serve tag. The installed catalog contained 62 AIE2P entries. Only EmbeddingGemma-300M carries the unquantized label, and it returns embeddings. [Pinned FLM catalog](https://raw.githubusercontent.com/ROCm/FastFlowLM/v1.0.14/src/model_list.json)
+
 ## Reproduce
 
 Run in `nix develop` from the fork root. Set `bf16` to the pinned Qwen BF16 GGUF above. Use a fresh output directory.
