@@ -37,3 +37,5 @@ python -m ruff check .
 The median warm replay spent 3.42 s in 211 dense projections and 1.89 s in generic programs. Projection time outside raw context loads and submissions included about 1.57 s of host work. Measure the weight copies separately from activation copies and dispatch before choosing a packing optimization. Any reuse across calls must account for modified weights, views and address reuse. [Performance breakdown](../docs/developer/xdna.md#decode-attention-over-the-live-cache-prefix) · [Packing and dispatch](../tinygrad/runtime/ops_xdna.py)
 
 The follow-up at `5302042dc` measured these copies and introduced bounded weight panels. [Weight-packing results](xdna-weight-packing.md)
+
+The direct BF16 matmul checkpoint reduced the five-token warm median from 6.34 to 4.66 s/token. Set `XDNA_DIRECT_GEMM=0` when reproducing the earlier packet-era controls. [Direct matmul and reproduction](xdna-direct-gemm.md)
