@@ -1,0 +1,407 @@
+{
+  "model": "Qwen3.5-2B block 0",
+  "device": "Ryzen AI 5 340 NPU, Linux amdxdna",
+  "parent_commit": "67b5b6faaf886f44d8b70e4086fede1ea9946a7d",
+  "source_sha256": {
+    "extra/xdna/q4k_weights.py": "f6549c07a6e8e7d2185fa1113c831a1c74e0bf946660b36f745e633173b95934",
+    "extra/xdna/qwen35_block.py": "c4f8f5c3f763e981fcc6fa43d0f59688dc8ce45ea9eea1e9addb5db27696a3fa",
+    "extra/xdna/qwen35_block_bench.py": "72c37f70895026941e0f94216787d4d452779bea26d14b343296183afb0a313c",
+    "extra/xdna/qwen35_block_reference.py": "99bf6b8157b4cd0f8567c02c1e15271547b276e3627d8f12d496aad637ec2528",
+    "extra/xdna/qwen35_block_weights.py": "013ffb293a6ddfab7d2967bd0a4ed660cd82937a7cf59fb75a5d4e28f3c655ff",
+    "tinygrad/llm/model.py": "f9003990269d4d433a446472b8146eca4e460fb56c72e374d4e5dff40426f316",
+    "tinygrad/renderer/xdna.py": "2766bb9f16e1d1172354dd16632dc79dbaf7c681412972dd33184d2776fd167a",
+    "tinygrad/renderer/xdna_delta.py": "19189610f8823f4c2a2fd236ce8d468a3584ccfc76f5a16820c215767affa9e0",
+    "tinygrad/renderer/xdna_delta_design.py": "3a13c7c4a843ee75f0436aecbdfa1f9c8e90040b7b5fa474489899f6891e7692",
+    "tinygrad/renderer/xdna_window.py": "8225df0cbbd33062f3dbf15a51a65c3acd091eaf0d931fe851ddeca487d38662",
+    "tinygrad/runtime/ops_xdna.py": "a84b5e1004059a948a30784943799520025154af17b87f57c802d51ef105020a"
+  },
+  "pre_plane_source_overrides": {
+    "tinygrad/renderer/xdna.py": "6b85341f551efe6e5746c56525d60dbac4327b5aee18bd55bbb49e68ef39673e",
+    "tinygrad/renderer/xdna_window.py": "3b0ec41faa16776e326c7d553fe229cc62bb50d9ee1f92139c2d707cc15894d6",
+    "tinygrad/runtime/ops_xdna.py": "4b5c2ecc2f65cfbe0beb96a3d7e44a38d55ebd7f271794608d7f64072f604e89"
+  },
+  "checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+  "token_ids": [
+    248045,
+    846
+  ],
+  "precision": "FLM Q4_K main weights, packed on XDNA and predecoded on CPU; FP32 activations and state; FP64 CPU reference",
+  "rtol": 0.0002,
+  "atol": 0.0002,
+  "timing": "warm two-token block replay with both FP32 outputs read back; independent pairs start at position zero",
+  "context_cache_capacity": 2,
+  "openblas_num_threads": 2,
+  "run_order": [
+    "base-generic-a",
+    "final-a",
+    "base-fused",
+    "final-generic",
+    "final-b",
+    "base-generic-b"
+  ],
+  "modes": {
+    "base-generic": "original window planner, ordinary tinygrad recurrence",
+    "base-fused": "original window planner, fused recurrence",
+    "final-generic": "packed read-only planes, ordinary tinygrad recurrence",
+    "final": "packed read-only planes, fused recurrence"
+  },
+  "runs": {
+    "base-generic-a": {
+      "wall_s": [
+        1.3581208670002525,
+        1.3248412649991224,
+        1.3995323019989883,
+        1.3098938550028834,
+        1.3548211329980404
+      ],
+      "median_pair_s": 1.3548211329980404,
+      "raw_submissions": {
+        "generic": 346,
+        "gemm": 8,
+        "window": 904,
+        "q4k_gemv": 12
+      },
+      "total_submissions": 1270,
+      "program_calls": {
+        "generic": 38,
+        "gemm": 4,
+        "window": 12,
+        "q4k_gemv": 12
+      },
+      "audited_program_wall_s": {
+        "generic": 0.18540114800271112,
+        "gemm": 0.020046596007887274,
+        "window": 1.0066594760064618,
+        "q4k_gemv": 0.08497049799188972
+      },
+      "output_sha256": [
+        "57195f18323e21877d25b3f9a7479a6f920ea11c5346af2d093d1be612e6de47",
+        "72e23d1267bfa98692e2dc251b1e8369e4c2429ad114fcac300c0960d0c24c84",
+        "f96d29618e45ef42d19491e293a05f14cd358d044ab21874b3d4554af7440164"
+      ]
+    },
+    "final-a": {
+      "wall_s": [
+        0.5554080969959614,
+        0.5695208059987635,
+        0.5650845449999906,
+        0.5826526099990588,
+        0.5483641539976816
+      ],
+      "median_pair_s": 0.5650845449999906,
+      "raw_submissions": {
+        "generic": 336,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 42,
+        "gated_delta": 2
+      },
+      "total_submissions": 400,
+      "program_calls": {
+        "generic": 32,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.17477039001096273,
+        "gemm": 0.022100267990026623,
+        "q4k_gemv": 0.08563288999721408,
+        "window": 0.11295024301216472,
+        "gated_delta": 0.13988330100255553
+      },
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ]
+    },
+    "base-fused": {
+      "wall_s": [
+        1.1544500939999125,
+        1.0626017109971144,
+        1.1364771889930125,
+        1.1491135420001228,
+        1.1666030709966435
+      ],
+      "median_pair_s": 1.1491135420001228,
+      "raw_submissions": {
+        "generic": 336,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 808,
+        "gated_delta": 2
+      },
+      "total_submissions": 1166,
+      "program_calls": {
+        "generic": 32,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.17511081897828262,
+        "gemm": 0.022142953996080905,
+        "q4k_gemv": 0.08627207000972703,
+        "window": 0.6539195259902044,
+        "gated_delta": 0.14029874699917855
+      },
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ]
+    },
+    "final-generic": {
+      "wall_s": [
+        0.7901122680050321,
+        0.7910308769933181,
+        0.7951801210001577,
+        0.7870317810011329,
+        0.798194623006566
+      ],
+      "median_pair_s": 0.7910308769933181,
+      "raw_submissions": {
+        "generic": 346,
+        "gemm": 8,
+        "window": 138,
+        "q4k_gemv": 12
+      },
+      "total_submissions": 504,
+      "program_calls": {
+        "generic": 38,
+        "gemm": 4,
+        "window": 12,
+        "q4k_gemv": 12
+      },
+      "audited_program_wall_s": {
+        "generic": 0.19829429300443735,
+        "gemm": 0.020300931006204337,
+        "window": 0.47169498701259727,
+        "q4k_gemv": 0.08796399600396398
+      },
+      "output_sha256": [
+        "57195f18323e21877d25b3f9a7479a6f920ea11c5346af2d093d1be612e6de47",
+        "72e23d1267bfa98692e2dc251b1e8369e4c2429ad114fcac300c0960d0c24c84",
+        "f96d29618e45ef42d19491e293a05f14cd358d044ab21874b3d4554af7440164"
+      ]
+    },
+    "final-b": {
+      "wall_s": [
+        0.574385710999195,
+        0.5711522550045629,
+        0.5859306050042505,
+        0.5774082790012471,
+        0.5684825390053447
+      ],
+      "median_pair_s": 0.574385710999195,
+      "raw_submissions": {
+        "generic": 336,
+        "gemm": 8,
+        "q4k_gemv": 12,
+        "window": 42,
+        "gated_delta": 2
+      },
+      "total_submissions": 400,
+      "program_calls": {
+        "generic": 32,
+        "gemm": 4,
+        "q4k_gemv": 12,
+        "window": 6,
+        "gated_delta": 2
+      },
+      "audited_program_wall_s": {
+        "generic": 0.18153910798719153,
+        "gemm": 0.020918572001392022,
+        "q4k_gemv": 0.08645460601110244,
+        "window": 0.11815962800028501,
+        "gated_delta": 0.1407492380021722
+      },
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ]
+    },
+    "base-generic-b": {
+      "wall_s": [
+        1.3531039410008816,
+        1.3598314199989545,
+        1.3308259549958166,
+        1.3744824000023073,
+        1.3893879879979067
+      ],
+      "median_pair_s": 1.3598314199989545,
+      "raw_submissions": {
+        "generic": 346,
+        "gemm": 8,
+        "window": 904,
+        "q4k_gemv": 12
+      },
+      "total_submissions": 1270,
+      "program_calls": {
+        "generic": 38,
+        "gemm": 4,
+        "window": 12,
+        "q4k_gemv": 12
+      },
+      "audited_program_wall_s": {
+        "generic": 0.1987858559950837,
+        "gemm": 0.02144523100287188,
+        "window": 0.9453959069869597,
+        "q4k_gemv": 0.08782574799988652
+      },
+      "output_sha256": [
+        "57195f18323e21877d25b3f9a7479a6f920ea11c5346af2d093d1be612e6de47",
+        "72e23d1267bfa98692e2dc251b1e8369e4c2429ad114fcac300c0960d0c24c84",
+        "f96d29618e45ef42d19491e293a05f14cd358d044ab21874b3d4554af7440164"
+      ]
+    }
+  },
+  "pooled_median_two_token_s": {
+    "baseline": 1.3564709999991464,
+    "final": 0.5703365305016632
+  },
+  "speedup": 2.378369484427038,
+  "output_sha256_order": [
+    "first",
+    "second",
+    "second_after_reset"
+  ],
+  "accuracy": {
+    "tinygrad_cpu": {
+      "max_abs_errors": {
+        "first": {
+          "output": 3.848631530578572e-06,
+          "conv_state": 3.510119751481966e-05,
+          "recurrent_state": 3.429830618739693e-06
+        },
+        "second": {
+          "output": 1.8427872416904023e-06,
+          "conv_state": 7.202239901715757e-05,
+          "recurrent_state": 7.1184901297982606e-06
+        },
+        "second_after_reset": {
+          "output": 1.1160227237905218e-06,
+          "conv_state": 7.202239901715757e-05,
+          "recurrent_state": 4.420047419850803e-06
+        },
+        "second_without_recurrent": {
+          "output": 2.1314781812886707e-06,
+          "conv_state": 7.202239901715757e-05,
+          "recurrent_state": 5.507028382867318e-06
+        },
+        "second_without_convolution": {
+          "output": 9.772898041382483e-07,
+          "conv_state": 7.202239901715757e-05,
+          "recurrent_state": 7.265450725046918e-06
+        },
+        "warm_second": {
+          "output": 1.8427872416904023e-06,
+          "conv_state": 7.202239901715757e-05,
+          "recurrent_state": 7.1184901297982606e-06
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.0681641101837158,
+        "recurrent": 0.0464010089635849,
+        "convolution": 0.9550473690032959
+      },
+      "output_sha256": [
+        "bdf305f2dc7f225af9164dbc967f925e7ef2edfb36ddbbcb55071bdb65272e1e",
+        "d420d7e5c6a3226dea1077910adce9f46327a9d72f919547a848518f5138a581",
+        "85e108f6c25534d0c27009e6a9e3ca2aa56a4267bb1bbf80e38204359c4b8118"
+      ]
+    },
+    "unfused_xdna": {
+      "max_abs_errors": {
+        "first": {
+          "output": 6.47123590069576e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        "second": {
+          "output": 3.630926584952121e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        "second_after_reset": {
+          "output": 2.051634586053286e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 8.197137646881458e-06
+        },
+        "second_without_recurrent": {
+          "output": 4.515663972304296e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.0156190675347787e-05
+        },
+        "second_without_convolution": {
+          "output": 1.9607664429321936e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.215303159662895e-05
+        },
+        "warm_second": {
+          "output": 3.630926584952121e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.0681650638580322,
+        "recurrent": 0.04640110209584236,
+        "convolution": 0.955048680305481
+      },
+      "output_sha256": [
+        "57195f18323e21877d25b3f9a7479a6f920ea11c5346af2d093d1be612e6de47",
+        "72e23d1267bfa98692e2dc251b1e8369e4c2429ad114fcac300c0960d0c24c84",
+        "f96d29618e45ef42d19491e293a05f14cd358d044ab21874b3d4554af7440164"
+      ]
+    },
+    "fused_xdna": {
+      "max_abs_errors": {
+        "first": {
+          "output": 6.3520266111449786e-06,
+          "conv_state": 8.469226196794466e-05,
+          "recurrent_state": 4.860342093349068e-06
+        },
+        "second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        },
+        "second_after_reset": {
+          "output": 2.051634586053286e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 8.197137646881458e-06
+        },
+        "second_without_recurrent": {
+          "output": 4.277245393202733e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.0156190675347787e-05
+        },
+        "second_without_convolution": {
+          "output": 1.9309641205444983e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.215303159662895e-05
+        },
+        "warm_second": {
+          "output": 3.154089426748996e-06,
+          "conv_state": 0.00011016937167340757,
+          "recurrent_state": 1.1996042965423115e-05
+        }
+      },
+      "token_two_max_abs_effect_of_reset": {
+        "both": 1.068164587020874,
+        "recurrent": 0.046401165425777435,
+        "convolution": 0.9550479650497437
+      },
+      "output_sha256": [
+        "f711fc07af162551e5ffc5c35a63248ee13e216f9e9ce940a6b4bcdea4fc3935",
+        "d393530ddc18a36e44880bded63ddb310f610de764cc69fd9b3a0c8dd18212d8",
+        "13eefbdf420c017ba10d4a402ee106781736bdea132ae8d9430ad26a24be8230"
+      ]
+    }
+  }
+}

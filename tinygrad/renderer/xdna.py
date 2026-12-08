@@ -8,7 +8,7 @@ from tinygrad.renderer.xdna_gemm import direct_gemm_eligible, MAX_GEMM_BATCH, ma
 from tinygrad.renderer.xdna_matvec import match_matvec
 from tinygrad.renderer.xdna_direct import render_direct_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
-from tinygrad.renderer.xdna_window import window_plan
+from tinygrad.renderer.xdna_window import difference_bounds, normalize_index, window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
 
 # Conservative starting point: two single-buffer FIFOs plus stack in tile SRAM.
@@ -163,7 +163,7 @@ class XDNACompiler(Compiler):
       cxx = 'q4k_gemv' in spec or spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
-      design = spec.pop('design') if 'q4k_gemv' in spec or spec.get('direct_gemm') else \
+      design = spec.pop('design') if spec.get('direct_gemm') or 'q4k_gemv' in spec or 'gated_delta' in spec else \
         tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),spec.get('gemm',{}).get('compute_tiles',1))
       (root/'design.mlir').write_text(design)
       commands = [
@@ -197,8 +197,14 @@ class XDNARenderer(ClangRenderer):
   # Keep BF16 storage and casts visible for typed GEMM matching. Generic BF16
   # arithmetic still widens to FP32 and explicitly rounds its result to BF16.
   extra_matcher = pm_narrow_uint + create_non_native_float_pats((dtypes.bfloat16,))
-  string_rewrite = pm_bf16_ushort_const + PatternMatcher([(UPat(Ops.RANGE, name='x'), lambda ctx,x:ctx.render_range(x))]) \
-    + ClangRenderer.string_rewrite
+  string_rewrite = pm_bf16_ushort_const + PatternMatcher([
+    (UPat(Ops.RANGE, name='x'), lambda ctx,x:ctx.render_range(x)),
+    (UPat((Ops.CMPEQ,Ops.CMPNE),src=(UPat.var('a',dtypes.float32),UPat.var('a')),name='x'), lambda ctx,x,a:
+     f'((tg_fbits({ctx[a]})&0x7fffffffu){">" if x.op is Ops.CMPNE else "<="}0x7f800000u)' if x.max_numel()==1 else None),
+    (UPat((Ops.CMPEQ,Ops.CMPNE),src=[UPat.var('a',dtypes.float32),UPat.cvar('c').cast(dtypes.float32)],name='x'), lambda ctx,x,a,c:
+     f'(tg_fbits({ctx[a]}){"!=" if x.op is Ops.CMPNE else "=="}{hex(0x7f800000 if c.val>0 else 0xff800000)}u)'
+     if x.max_numel()==1 and abs(c.val)==float('inf') else None),
+  ]) + ClangRenderer.string_rewrite
 
   def __init__(self, target:Target): self.target, self.compiler = target, XDNACompiler()
   def supported_dtypes(self): return {dtypes.bool, dtypes.int8, dtypes.uint8, dtypes.int16, dtypes.uint16,
@@ -242,7 +248,13 @@ class XDNARenderer(ClangRenderer):
   def render_index(self, x:UOp, buf:UOp, idx:UOp):
     if self.windowing and buf in self.windowing[1] and buf.addrspace != AddrSpace.ALU:
       p = self.windowing[1].index(buf)
-      i,step = 2*len(self.windowing[0])+p,self.windowing[2]['params'][p]['step']
+      param = self.windowing[2]['params'][p]
+      if planes:=param.get('planes'):
+        lane, = self.windowing[0]
+        base,_ = difference_bounds(normalize_index(idx),lane)
+        offset = planes.index(base)*self.windowing[2]['window']['chunk']
+        return f'({self[buf]}+({offset}+({self[lane]}-tg_window[0])))'
+      i,step = 2*len(self.windowing[0])+p,param['step']
       return f'({self[buf]}+((({self[idx]})-tg_window[{i}])/{step}))'
     if self.tiling and buf in self.tiling[3]:
       base, stride, _ = self.tiling[3][buf]
@@ -251,6 +263,14 @@ class XDNARenderer(ClangRenderer):
 
   def render_kernel(self, function_name, kernel, bufs, uops, prefix=None) -> str:
     source = super().render_kernel(function_name, kernel, bufs, uops, prefix)
+    # Peano's legalizer cannot lower G_IS_FPCLASS for combined NaN/Inf checks.
+    # Volatile keeps InstCombine from turning the integer comparisons back into FP classification.
+    if 'tg_fbits(' in source:
+      source = '''static inline unsigned tg_fbits(float x) {
+  volatile unsigned bits = __builtin_bit_cast(unsigned, x);
+  return bits;
+}
+'''+source
     if any(u.dtype == dtypes.bfloat16 for u in uops):
       # Match Clang's manual BF16 conversions: widening preserves all storage
       # bits, narrowing uses ties-to-even and retains NaN payload information.

@@ -7,6 +7,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.helpers import ContextVar, ceildiv, prod, unwrap, getenv
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
+from tinygrad.renderer.xdna_delta import validate_delta
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_matvec import validate_matvec
@@ -22,6 +23,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'gated_delta' in meta:
+    validate_delta(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'q4k_gemv' in meta:
     validate_q4k(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -79,6 +83,8 @@ class XDNAProgram(Program['XDNADevice']):
     if 'q4k_gemv' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dt for (_,space,dtype,_),dt in
                                       zip(self.signature,(dtypes.float32,dtypes.float32,dtypes.uint8))):
       raise ValueError("XDNA Q4_K GEMV requires global FP32 output, FP32 activation and packed uint8 weights")
+    if 'gated_delta' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dtypes.float32 for _,space,dtype,_ in self.signature):
+      raise ValueError("XDNA gated delta requires four global FP32 buffers")
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA uses a compile-time tile layout")
@@ -92,9 +98,10 @@ class XDNAProgram(Program['XDNADevice']):
       for i, (a, p) in enumerate(zip(args, params)):
         if p['scalar']: continue
         for b, q in zip(args[i+1:], params[i+1:]):
-          if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
-            raise ValueError("XDNA overlapping writable parameter views are unsupported")
-      if self.meta.get('direct_gemm') or 'q4k_gemv' in self.meta: return self._direct_gemm(args,wait,timeout)
+          if q['scalar'] or not (p['write'] or q['write']): continue
+          x,y = (a.offset,b.offset) if isinstance(a,XDNAPointer) and isinstance(b,XDNAPointer) and a.bo is b.bo else (a,b)
+          if max(x,y) < min(x+p['buffer_size'], y+q['buffer_size']): raise ValueError("XDNA overlapping writable parameter views are unsupported")
+      if self.meta.get('direct_gemm') or 'q4k_gemv' in self.meta or 'gated_delta' in self.meta: return self._direct(args,wait,timeout)
       if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
@@ -124,17 +131,19 @@ class XDNAProgram(Program['XDNADevice']):
         for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
       return elapsed if wait else None
 
-  def _direct_gemm(self,args,wait,timeout):
+  def _direct(self,args,wait,timeout):
     with ExitStack() as temps:
-      bos,views = [],[]
-      copy_out = None
-      roles = (1,2,0) if 'q4k_gemv' in self.meta else self.meta['gemm']['roles']
-      for role in roles:  # The compiled DMA sequence always takes A, B, C in this order.
+      bos,views,copy_out = [],[],[]
+      roles:tuple[int,...]|list[int]
+      if 'gated_delta' in self.meta: roles = (2,3,0,1)  # controls, old state, new state, core
+      elif 'q4k_gemv' in self.meta: roles = (1,2,0)
+      else: roles = self.meta['gemm']['roles']
+      for role in roles:
         addr,p = args[role],self.meta['params'][role]
         size = p['buffer_size']
         if isinstance(addr,XDNAPointer):
           if addr.bo.device is not self.dev.raw or not addr.bo.handle or size > addr.nbytes:
-            raise ValueError('invalid XDNA GEMM buffer view')
+            raise ValueError('invalid XDNA direct buffer view')
           if (addr.bo.address+addr.offset)%4 == 0:
             bos.append(addr.bo)
             views.append((addr.offset,size))
@@ -143,14 +152,14 @@ class XDNAProgram(Program['XDNADevice']):
         # Copy fresh input bytes on every invocation, including replay.
         storage = self.dev.allocator.alloc(size)
         temps.callback(self.dev.allocator.free,storage,size)
-        if p['write']: copy_out = addr,storage.buf,size
+        if p['write']: copy_out.append((addr,storage.buf,size))
         else: ctypes.memmove(storage.buf,addr,size)
         bos.append(storage.meta)
         views.append((0,size))
       start = time.perf_counter()
       self.dev.raw.run(bos,timeout_ms=10000 if timeout is None else timeout,views=views)
       elapsed = time.perf_counter()-start
-      if copy_out is not None: ctypes.memmove(*copy_out)
+      for dest,src,size in copy_out: ctypes.memmove(dest,src,size)
     return elapsed if wait else None
 
   def _window(self, args, wait, timeout):
@@ -171,10 +180,15 @@ class XDNAProgram(Program['XDNADevice']):
       for dest,offset,length in transfers: dest[:] = memoryview(result)[offset:offset+length].cast(STORAGE_FORMATS[dest.itemsize])
       packet,transfers,pending,used = bytearray(size*batch),[],{},0
     for coords,ends,bases in window_steps(self.meta,args):
-      staging,spans = [],{}
+      staging:list[tuple[int,int,int,int,int,bool]] = []
+      spans = {}
       for i,(arg,p,base) in enumerate(zip(args,self.meta['params'],bases)):
         if p['scalar']: continue
         itemsize,step = p['itemsize'],p['step']
+        if planes:=p.get('planes'):
+          pitch = self.meta['window']['chunk']*itemsize
+          staging.extend((arg+(base+plane)*itemsize,p['offset']+j*pitch,ends[0]-coords[0],itemsize,1,False) for j,plane in enumerate(planes))
+          continue
         lo = max(0,(-base+step-1)//step)
         hi = min(p['size']//itemsize,(p['buffer_size']//itemsize-base+step-1)//step)
         if hi <= lo: continue

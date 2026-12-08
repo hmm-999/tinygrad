@@ -210,6 +210,33 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_gated_delta(self):
+    import numpy as np
+    from tinygrad import Tensor, TinyJit
+    from tinygrad.renderer.xdna_delta import delta_step
+    rng = np.random.default_rng(35)
+    controls = rng.standard_normal((16,387),dtype=np.float32) * 0.05
+    controls[:,384:386] = rng.uniform(0.1,0.9,(16,2))
+    ctrl,history = Tensor.empty(16,387,device='XDNA').realize(),Tensor.empty(16,128,128,device='XDNA').realize()
+    @TinyJit
+    def step(c,h):
+      state,out = delta_step(c,h)
+      return state.realize(out),out
+    for i in range(4):
+      # Mixed head resets, changed input at the same addresses, and NaNs in history that a reset discards.
+      controls[:,386] = (np.arange(16)+i)%2
+      old = rng.standard_normal((16,128,128),dtype=np.float32)
+      old[controls[:,386]==1] = np.nan
+      ctrl._buffer().host[:] = memoryview(controls).cast('B')
+      history._buffer().host[:] = memoryview(old).cast('B')
+      state,out = step(ctrl,history)
+      q,k,v = np.split(controls[:,:384].astype(np.float64),3,axis=1)
+      decayed = np.where(controls[:,386,None,None]!=0,0.0,old.astype(np.float64))*controls[:,384,None,None]
+      delta = (v-np.einsum('hvk,hk->hv',decayed,k))*controls[:,385,None]
+      expected = decayed+delta[:,:,None]*k[:,None,:]
+      np.testing.assert_allclose(state.numpy(),expected,rtol=2e-5,atol=1e-6)
+      np.testing.assert_allclose(out.numpy(),np.einsum('hvk,hk->hv',expected,q),rtol=2e-5,atol=1e-6)
+
   def check_packed_q4k(self):
     import numpy as np
     from extra.xdna.q4k_weights import decode_q4k
@@ -499,6 +526,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_deep_bf16_tiles()
     self.check_direct_gemm_views()
     self.check_packed_q4k()
+    self.check_gated_delta()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))
     import numpy as np

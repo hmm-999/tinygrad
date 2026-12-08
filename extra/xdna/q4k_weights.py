@@ -41,13 +41,19 @@ def _bf16_rne(values:np.ndarray) -> np.ndarray:
   bits = values.astype(np.float32,copy=False).view(np.uint32)
   return ((bits + 0x7fff + ((bits >> 16) & 1)) & np.uint32(0xffff0000)).view(np.float32)
 
-def _q8_input(row_tiles:np.ndarray, row:int, norm_bits:np.ndarray) -> np.ndarray:
+def decode_q8_row(row_tiles:np.ndarray, row:int) -> np.ndarray:
+  """Decode one row of FLM Q8_0 tiles, retaining the full FP32 scale × signed-code product."""
+  if (row_tiles.ndim != 2 or row_tiles.shape[1] != 8704 or row_tiles.dtype not in (np.uint8,np.int8) or
+      type(row) is not int or not 0 <= row < 32): raise ValueError('expected FLM Q8_0 tiles and row 0..31')
   # embedding_q8_0.hpp stores eight BF16 group scales per row before the signed 8-bit codes.
   raw = row_tiles.view(np.uint8)
   scale_bits = np.ascontiguousarray(raw[:,:512]).view('<u2').reshape(-1,8,32)[:,:,row]
   scales = (scale_bits.astype(np.uint32) << 16).view(np.float32)
   codes = raw[:,512:].view(np.int8).reshape(-1,8,32,32)[:,:,:,row]
-  embedding = _bf16_rne(scales[:,:,None]*codes).reshape(-1)
+  return (scales[:,:,None]*codes).reshape(-1)
+
+def _q8_input(row_tiles:np.ndarray, row:int, norm_bits:np.ndarray) -> np.ndarray:
+  embedding = _bf16_rne(decode_q8_row(row_tiles,row))
   # rms_residual.cc uses the checkpoint gain directly. This CPU reference evaluates
   # the mean in FP64, then rounds the reciprocal RMS to FP32 and the output to BF16.
   # FLM uses a tile reduction and its own invsqrt instruction.

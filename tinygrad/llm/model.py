@@ -1154,6 +1154,16 @@ class GatedDeltaNetBlock(FFNBlock):
                              q.contiguous(), k.contiguous(), v.contiguous(), beta.contiguous(), alpha_in, state_dep,
                              pos if isinstance(pos, UOp) else UOp.const(int(pos)), batch=int(B), heads=self.num_v_heads,
                              tokens=T_pad, v_tiles=self.head_v_dim // 4, k_blks=self.head_k_dim // 32, alpha_k=alpha_k, arch=target[0])
+    elif (isinstance(q.device,str) and q.device.split(':')[0] == "XDNA" and getenv("XDNA_GATED_DELTA",1) and not is_kda and
+          not symbolic and state_dep.dtype == dtypes.float32 and (B,T_pad,self.num_v_heads,self.head_v_dim,self.head_k_dim) == (1,1,16,128,128)):
+      from tinygrad.renderer.xdna_delta import delta_step
+      # Each head consumes one control record and a contiguous [V,K] state. Keep the position-zero reset on device for JIT replay.
+      heads = self.num_v_heads
+      controls = q.reshape(heads,-1).cat(k.reshape(heads,-1),v.reshape(heads,-1),alpha.reshape(heads,1),beta.reshape(heads,1),
+                                        initial.float().expand(heads,1),dim=-1)
+      new_state,readout = delta_step(controls.contiguous(), self.recurrent_state.reshape(heads,self.head_v_dim,self.head_k_dim).contiguous())
+      store = self.recurrent_state.uop.after(self.recurrent_state.uop.store(new_state.reshape(self.recurrent_state.shape).uop))
+      core_out = Tensor(readout.reshape(1,heads,1,self.head_v_dim).uop.after(store,self.conv_state.uop.after(conv_state_stores[0])))
     if core_out is not None:
       core = core_out.transpose(1, 2)
     else:

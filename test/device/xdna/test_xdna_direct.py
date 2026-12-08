@@ -90,12 +90,12 @@ class TestXDNADirect(unittest.TestCase):
     out,a,w = (self.pointer(s+12) for s in self.sizes)
     view = XDNAAllocator(self.dev)._offset
     args = [view(view(p,s+4,4),s,4) for p,s in zip((out,a,w),self.sizes)]
-    self.prg._direct_gemm(args,False,70)
+    self.prg._direct(args,False,70)
     self.raw.run.assert_called_once_with([a.bo,w.bo,out.bo],timeout_ms=70,views=[(8,s) for s in (self.sizes[1],self.sizes[2],self.sizes[0])])
     self.alloc.alloc.assert_not_called()
     with self.assertRaisesRegex(ValueError,'outside parent'): view(args[1],a.nbytes,0)
     w.bo.handle = 0
-    with self.assertRaisesRegex(ValueError,'buffer view'): self.prg._direct_gemm(args,False,None)
+    with self.assertRaisesRegex(ValueError,'buffer view'): self.prg._direct(args,False,None)
 
   def test_staging_copies_current_bytes_and_only_publishes_success(self):
     out,a,w = (self.pointer(s+8) for s in self.sizes)
@@ -108,9 +108,9 @@ class TestXDNADirect(unittest.TestCase):
         self.assertEqual(bytes(bos[0].data),bytes([val])*self.sizes[1])
         ctypes.memset(bos[2].address,val,self.sizes[0])
       self.raw.run.side_effect = run
-      self.prg._direct_gemm(args,True,None)
+      self.prg._direct(args,True,None)
       self.assertEqual(bytes(out.bo.data),bytes(4)+bytes([val])*self.sizes[0]+bytes(4))
     self.raw.run.side_effect = RuntimeError('submission failed')
-    with self.assertRaisesRegex(RuntimeError,'submission failed'): self.prg._direct_gemm(args,False,None)
+    with self.assertRaisesRegex(RuntimeError,'submission failed'): self.prg._direct(args,False,None)
     self.assertEqual(bytes(out.bo.data),bytes(4)+b'\x62'*self.sizes[0]+bytes(4))
     self.assertEqual(self.alloc.free.call_count,6)

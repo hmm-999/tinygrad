@@ -145,7 +145,7 @@ def validate_window(meta):
   # padded packets no-ops even when this plan has no selected outer loops.
   end,args = round_up(4*(2*len(w['axes'])+len(params)+1),64),[]
   for p in params:
-    if not isinstance(p,dict) or set(p) != {'offset','size','buffer_size','scalar','write','base','itemsize','step','bounds'}:
+    if not isinstance(p,dict) or set(p)-{'planes'} != {'offset','size','buffer_size','scalar','write','base','itemsize','step','bounds'}:
       raise ValueError('invalid XDNA window parameter')
     if any(type(p[k]) is not int for k in ('offset','size','buffer_size','itemsize','step')): raise ValueError('invalid XDNA window storage')
     if (p['itemsize'] not in (1,2,4,8) or p['offset'] < end or p['offset']%64 or p['size'] <= 0 or
@@ -153,6 +153,13 @@ def validate_window(meta):
         not 0 < p['step'] < 2**31 or (p['size']//p['itemsize']-1)*p['step'] >= 2**31 or
         p['offset']+p['size'] > meta['size']): raise ValueError('invalid XDNA window storage bounds')
     if type(p['scalar']) is not bool or type(p['write']) is not bool: raise ValueError('invalid XDNA window flags')
+    if 'planes' in p:
+      planes = p['planes']
+      if (p['write'] or p['scalar'] or p['step'] != 1 or p['base'] != ['axis',0] or
+          len(w['axes']) != 1 or type(width:=w['axes'][0]) is not int or width <= 0 or
+          not isinstance(planes,list) or len(planes) < 2 or any(type(base) is not int for base in planes) or
+          planes[0] < 0 or any(a+width>b for a,b in zip(planes,planes[1:])) or (planes[-1]+width)*p['itemsize']>p['buffer_size'] or
+          p['size'] != len(planes)*w['chunk']*p['itemsize']): raise ValueError('invalid XDNA read-only window planes')
     if p['scalar']:
       if (p['write'] or p['base'] != 0 or p['step'] != 1 or p['itemsize'] != 4 or p['size'] != 4 or p['buffer_size'] != 4 or
           not isinstance(p['bounds'],list) or len(p['bounds']) != 2 or any(type(v) is not int for v in p['bounds']) or
@@ -193,6 +200,7 @@ def window_plan(uops:list[UOp]):
   accesses = {p:[u for u in uops if u.op is Ops.INDEX and u.src[0] is p] for p in params}
   if any(a.max_numel() != 1 for aa in accesses.values() for a in aa): raise NotImplementedError('XDNA dynamic windows require scalar accesses')
   indices = {a:normalize_index(a.src[1]) for aa in accesses.values() for a in aa}
+  written = {u.src[0].buf_uop for u in uops if u.op is Ops.STORE}
   if any(u.op is Ops.INDEX and u.addrspace == AddrSpace.GLOBAL and u.src[0] not in params for u in uops):
     raise NotImplementedError('XDNA window needs direct parameter accesses')
   for count in range(min(len(ranges),8)+1):
@@ -232,6 +240,17 @@ def window_plan(uops:list[UOp]):
     refs = {p:['arg',i] for i,p in enumerate(params) if p.addrspace == AddrSpace.ALU} | {aliases[r]:['axis',i] for i,r in enumerate(chosen)}
     try:
       axis_exprs = [expression(r.src[0].without_after.substitute(aliases,walk=True).simplify(),refs) for r in chosen]
+      # A single pointwise loop can read several disjoint planes of a tensor.
+      # Prove each access is lane+constant and each complete plane fits its input.
+      # Only the active lanes of each plane need to travel in the packet.
+      planes = {}
+      if len(ranges)==count==1 and type(width:=axis_exprs[0]) is int:
+        for p in params:
+          if p in written or p.addrspace != AddrSpace.GLOBAL or len(accesses[p]) < 2: continue
+          bounds = [difference_bounds(indices[a],chosen[0]) for a in accesses[p]]
+          offsets = sorted({a for a,_ in bounds})
+          if (len(offsets)>1 and all(a==b for a,b in bounds) and offsets[0]>=0 and offsets[-1]+width<=p.max_numel() and
+              all(a+width<=b for a,b in zip(offsets,offsets[1:]))): planes[p] = offsets
       def plan(chunk):
         shift = UOp.variable('xdna_lane',0,chunk-1,dtypes.int32) if chunk > 1 else UOp.const(0,dtypes.int32)
         at_tile = aliases | residuals | ({chosen[-1]:aliases[chosen[-1]]+shift} if count else {})
@@ -240,7 +259,8 @@ def window_plan(uops:list[UOp]):
         for p in params:
           scalar,itemsize = p.addrspace == AddrSpace.ALU,p.dtype.itemsize
           base,size,step = UOp.const(0,dtypes.int32),p.max_numel()*itemsize,1
-          if not scalar and accesses[p]:
+          if p in planes: base,size = aliases[chosen[0]],len(planes[p])*chunk*itemsize
+          elif not scalar and accesses[p]:
             base = indices[accesses[p][0]].substitute(at_base,walk=True).simplify()
             tile_indices = [indices[a].substitute(at_tile,walk=True).simplify() for a in accesses[p]]
             diffs = [difference_bounds(index,base) for index in tile_indices]
@@ -260,7 +280,7 @@ def window_plan(uops:list[UOp]):
             base,size = (base+lo).simplify(),((hi-lo-1)//step+1)*itemsize
           offset = round_up(offset,64)
           result.append({'offset':offset,'size':size,'buffer_size':p.max_numel()*itemsize,'scalar':scalar,
-                         'write':any(u.op is Ops.STORE and u.src[0].buf_uop is p for u in uops),'base':expression(base,refs),
+                         'write':p in written,'base':expression(base,refs),**({'planes':planes[p]} if p in planes else {}),
                          'itemsize':itemsize,'step':step,'bounds':[int(p.vmin),int(p.vmax)] if scalar else None})
           offset += size
         return {'window':{'axes':axis_exprs,'chunk':chunk},'params':result,'size':round_up(offset,64),'batch':MAX_WINDOW_BATCH}

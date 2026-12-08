@@ -1,6 +1,7 @@
 import hashlib, math, pathlib, struct, tempfile, unittest
 import numpy as np
-from extra.xdna.q4k_weights import _q8_input, _qwen35_tiles, decode_q4k, load_qwen35_qkv_input
+from extra.xdna.q4k_weights import _q8_input, _qwen35_tiles, decode_q4k, decode_q8_row, load_qwen35_qkv_input
+from extra.xdna.qwen35_block_weights import load_qwen35_block
 from tinygrad import Tensor
 
 class TestXDNAQ4KWeights(unittest.TestCase):
@@ -52,14 +53,17 @@ class TestXDNAQ4KWeights(unittest.TestCase):
     def rounded(x):
       hi,lo = divmod(struct.unpack('<I',struct.pack('<f',x))[0],1<<16)
       return widen(hi + int(lo>0x8000 or (lo==0x8000 and hi%2==1)))
-    embedding = []
+    products = []
     for i in range(512):
       tile,col = divmod(i,256)
       scale = 0xbb81 + i//32 # negative BF16 values with a fractional mantissa
       code = i%255 - 127
       struct.pack_into('<H',packed[tile],2*(32*(col//32)+row),scale)
       struct.pack_into('b',packed[tile],512+col*32+row,code)
-      embedding.append(rounded(widen(scale)*code))
+      products.append(widen(scale)*code)
+    np.testing.assert_array_equal(decode_q8_row(packed,row),products)
+    embedding = [rounded(x) for x in products]
+    self.assertTrue(any(a!=b for a,b in zip(products,embedding)))
     inv_rms = np.float32(1/math.sqrt(math.fsum(v*v for v in embedding)/512+1e-6))
     expected = [rounded(np.float32(v*widen(g))*inv_rms) for v,g in zip(embedding,gains)]
     np.testing.assert_array_equal(_q8_input(packed,row,gains),expected)
@@ -69,7 +73,10 @@ class TestXDNAQ4KWeights(unittest.TestCase):
       checkpoint = pathlib.Path(directory)/'model.q4nx'
       for token in (-1,248320,True,1.5):
         with self.assertRaisesRegex(ValueError,'token ID'): load_qwen35_qkv_input(checkpoint,token)
+        with self.assertRaisesRegex(ValueError,'token ID'): load_qwen35_block(checkpoint,(248045,token))
+      with self.assertRaisesRegex(ValueError,'token ID'): load_qwen35_block(checkpoint,())
       checkpoint.write_bytes(b'wrong checkpoint')
       with self.assertRaisesRegex(ValueError,'digest'): load_qwen35_qkv_input(checkpoint,248045)
+      with self.assertRaisesRegex(ValueError,'digest'): load_qwen35_block(checkpoint,(248045,846))
 
 if __name__ == '__main__': unittest.main()
