@@ -6,6 +6,7 @@ Python control flow. other_inference_s includes graph preparation, compilation,
 and work outside XDNAProgram. All measurements include profiler overhead.
 gemm_input_dtypes and gemm_compute_tiles count observed GEMM invocations by
 compiled input dtype and tile count, including failures on the phase's owner thread.
+direct_gemm_calls counts invocations of the three-buffer DMA schedule.
 Other devices retain whole-phase timing/validation only; the XDNA categories
 remain empty and do not describe GPU kernel or dispatch time.
 """
@@ -85,6 +86,7 @@ class XDNAProfile:
         current['calls'] += 1
         if input_dtype is not None:
           gemm_input_dtypes[input_dtype] = gemm_input_dtypes.get(input_dtype,0)+1
+          if program.meta.get('direct_gemm'): phase['direct_gemm_calls'] = phase.get('direct_gemm_calls',0)+1
           tiles = str(program.meta['gemm'].get('compute_tiles',1))
           gemm_compute_tiles[tiles] = gemm_compute_tiles.get(tiles,0)+1
         current = previous

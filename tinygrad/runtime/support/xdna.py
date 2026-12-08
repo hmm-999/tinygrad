@@ -148,17 +148,18 @@ class XDNABuffer:
     return self.mapping[self.offset+offset:self.offset+offset+size]
 
   @serialized
-  def sync(self, direction:int):
-    self._check(0, 0)
+  def sync(self, direction:int, offset:int=0, size:int|None=None):
+    if size is None: size = self.size-offset
+    self._check(size,offset)
     if direction not in (TO_DEVICE, FROM_DEVICE): raise ValueError("invalid sync direction")
     if direction == FROM_DEVICE and self.device.from_sync_supported is False: direction = TO_DEVICE
-    try: ioctl(self.device.fd, 0x45, SyncBO(handle=self.handle, direction=direction, size=self.size))
+    try: ioctl(self.device.fd, 0x45, SyncBO(handle=self.handle, direction=direction, offset=offset, size=size))
     except OSError as e:
       # Some KMQ drivers reserve FROM_DEVICE for debug BOs. For ordinary BOs,
       # the TO_DEVICE path uses x86 clflush (writeback AND invalidate), which also
       # provides the required post-completion invalidation. Never ignore a failure.
       if direction != FROM_DEVICE or e.errno != errno.EINVAL: raise
-      ioctl(self.device.fd, 0x45, SyncBO(handle=self.handle, direction=TO_DEVICE, size=self.size))
+      ioctl(self.device.fd, 0x45, SyncBO(handle=self.handle, direction=TO_DEVICE, offset=offset, size=size))
       self.device.from_sync_supported = False
 
   @serialized
@@ -310,16 +311,23 @@ class XDNA:
       raise
 
   @serialized
-  def run(self, args:list[XDNABuffer], timeout_ms:int=10000):
+  def run(self, args:list[XDNABuffer], timeout_ms:int=10000, views:list[tuple[int,int]]|None=None):
     self.check_open()
     if (ctx := self.active) is None: raise RuntimeError("no kernel loaded")
     assert ctx.instructions is not None and ctx.command is not None
     if not 0 < timeout_ms <= 30000: raise ValueError("timeout must be 1..30000 ms")
     if any(a.device is not self or not a.handle for a in args): raise ValueError("invalid or foreign argument buffer")
-    packet = start_cu_packet(ctx.instructions.address, ctx.instruction_words, [a.address for a in args])
+    if views is None: views = [(0,a.size) for a in args]
+    if len(views) != len(args) or any(type(o) is not int or type(s) is not int or o < 0 or s <= 0 or o+s > a.size or (a.address+o)%4
+                                     for a,(o,s) in zip(args,views)):
+      raise ValueError("invalid XDNA DMA argument view")
+    packet = start_cu_packet(ctx.instructions.address, ctx.instruction_words, [a.address+o for a,(o,_) in zip(args,views)])
     ctx.command.write(packet)
-    handles = (U32*(len(args)+1))(ctx.instructions.handle, *(a.handle for a in args))
-    for arg in args: arg.sync(TO_DEVICE)
+    # ERT addresses are positional. EXEC_CMD reserves each backing GEM object once,
+    # including when separate tensor views occupy the same allocation.
+    unique = dict.fromkeys(a.handle for a in args)
+    handles = (U32*(len(unique)+1))(ctx.instructions.handle, *unique)
+    for a,(offset,size) in zip(args,views): a.sync(TO_DEVICE,offset,size)
     try:
       cmd = ioctl(self.fd, 0x46, ExecCmd(hwctx=ctx.handle, cmd_handles=ctx.command.handle, cmd_count=1,
                                        args=ct.addressof(handles), arg_count=len(handles)))
@@ -335,7 +343,7 @@ class XDNA:
           if e.errno != errno.EINTR: raise
       state = struct.unpack('<I', ctx.command.read(4))[0] & 0xf
       if state != 4: raise RuntimeError(f"NPU command completed with ERT state {state}, expected COMPLETED (4)")
-      for arg in args: arg.sync(FROM_DEVICE)
+      for a,(offset,size) in zip(args,views): a.sync(FROM_DEVICE,offset,size)
     except BaseException as error:
       self._unload_after_error(error)  # Never reuse a command BO after a timeout or a failed command.
       raise

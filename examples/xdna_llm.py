@@ -146,10 +146,11 @@ def main():
       hardware = {'device':device,'target':args.device,'arch':getattr(dev,'arch',None),
                   'renderer':type(dev.renderer).__name__,'interface':type(dev.iface).__name__ if hasattr(dev,'iface') else None}
       if device == 'XDNA':
+        from tinygrad.helpers import XDNA_DIRECT_GEMM
         from tinygrad.renderer.xdna import XDNA_MATVEC
         from tinygrad.runtime.ops_xdna import XDNA_BF16_PANELS
         hardware.update(context_cache=dev.raw.context_cache,requested_gemm_mode=getenv('XDNA_GEMM_MODE','scalar'),
-                        prefix_matvec=bool(XDNA_MATVEC),bf16_panels=bool(XDNA_BF16_PANELS))
+                        prefix_matvec=bool(XDNA_MATVEC),bf16_panels=bool(XDNA_BF16_PANELS),direct_gemm=bool(XDNA_DIRECT_GEMM))
     profile = XDNAProfile(args.profile,{'model':REPOSITORY,'revision':REVISION,'model_path':str(path), **hardware,
                                       'max_context':max_context,'kv_dtype':args.kv_dtype,'prompt_tokens':len(tokens),
                                       'prompt':args.prompt,'linear_dtype':args.linear_dtype,'accumulation_dtype':'float32',

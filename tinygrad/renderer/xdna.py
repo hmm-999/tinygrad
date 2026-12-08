@@ -1,11 +1,12 @@
 from __future__ import annotations
 import hashlib, json, os, pathlib, struct, subprocess, tempfile
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ContextVar, Target, round_up
+from tinygrad.helpers import ContextVar, Target, XDNA_DIRECT_GEMM, round_up
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import ClangRenderer, create_non_native_float_pats, pm_bf16_ushort_const, pm_narrow_uint
-from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, match_gemm, render_gemm, render_fp32_gemm
+from tinygrad.renderer.xdna_gemm import direct_gemm_eligible, MAX_GEMM_BATCH, match_gemm, render_gemm, render_fp32_gemm
 from tinygrad.renderer.xdna_matvec import match_matvec
+from tinygrad.renderer.xdna_direct import render_direct_gemm
 from tinygrad.renderer.xdna_gather import match_gather, render_gather
 from tinygrad.renderer.xdna_window import window_plan
 from tinygrad.uop.ops import Ops, UOp, UPat, PatternMatcher
@@ -162,8 +163,9 @@ class XDNACompiler(Compiler):
       cxx = spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
-      (root/'design.mlir').write_text(tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),
-                                                  spec.get('gemm',{}).get('compute_tiles',1)))
+      design = spec.pop('design') if spec.get('direct_gemm') else tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),
+                                                                                spec.get('gemm',{}).get('compute_tiles',1))
+      (root/'design.mlir').write_text(design)
       commands = [
         [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',
          '-fno-math-errno', '-fno-unroll-loops', '-fwrapv', '-ffp-contract=off', '-fstack-usage', '-Werror', filename, '-o', 'kernel.o'],
@@ -219,7 +221,9 @@ class XDNARenderer(ClangRenderer):
     total = sum(round_up(u.max_numel()*u.dtype.itemsize, 64) for u in uops if u.op is Ops.PARAM)
     if total > MAX_PACKET_BYTES and (gather:=match_gather(uops)) is not None: return render_gather(gather)
     if (total > MAX_PACKET_BYTES or any(u.op is Ops.PARAM and u.dtype == dtypes.bfloat16 for u in uops)) and \
-        (gemm:=match_gemm(uops)) is not None: return render_gemm(gemm)
+        (gemm:=match_gemm(uops)) is not None:
+      if XDNA_DIRECT_GEMM and direct_gemm_eligible(gemm): return render_direct_gemm(gemm)
+      return render_gemm(gemm)
     if XDNA_MATVEC and total > MAX_PACKET_BYTES and (mv:=match_matvec(uops)) is not None:
       return render_fp32_gemm(mv,(1,*mv['matvec']['shape'][1:]))
     self.tiling, self.windowing = None, None

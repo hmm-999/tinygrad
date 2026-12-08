@@ -7,12 +7,16 @@ scheduler, compilation, staging copies, and command submission.
 
 This backend is experimental. It implements a general UOp renderer, compiler,
 allocator, device, synchronous program execution, and TinyJit replay. Eligible
-BF16 matrix projections use two compute tiles in one column. Other kernels use
-one tile. The backend can
+BF16 matrix projections can use a single-core direct DMA schedule or a two-core
+packet schedule. Both fit in one column. The backend can
 run the complete pretrained SmolLM2-135M-Instruct model with a short context,
 including embedding lookup, all 30 transformer layers, and the vocabulary head.
 This is a correctness milestone; scalar execution and synchronous staging remain
 far too slow for interactive chat.
+
+The renderer selects [direct DMA](#direct-dma-for-dense-bf16-matmuls) by
+default for supported dense BF16 layouts. Set `XDNA_DIRECT_GEMM=0` when
+reproducing the earlier packet, weight-panel and compute-tile measurements.
 
 ## Run it
 
@@ -860,6 +864,68 @@ source measurements. All eight CPU checks passed in each diagnostic run.
 Activation packing took 0.14 s per warm replay in both modes. The diagnostic
 timers measure host preparation. DMA traffic and NPU execution are reflected
 in the full-program timings.
+
+### Direct DMA for dense BF16 matmuls
+
+For `A[M,K]` and weights stored contiguously as `W[N,K]`, the XDNA renderer can
+lower `a.float().matmul(w.float().T, dtype=dtypes.float32)` to one hardware
+submission. The compiler recognizes widened BF16 loads, FP32 reduction, contiguous
+rows, and a single K axis. Its current static bounds are M=1–4, N=32–1,536 in
+steps of 32, and K=192–1,536 in steps of 192. Other layouts and larger shapes
+continue through the existing renderer. The model and its layer names play no
+part in selection. [Layout and signature checks](../../tinygrad/renderer/xdna_gemm.py)
+
+The shim reads pairs of BF16 weights from their original buffer. The memory tile
+streams those pairs across 32 output channels, and two register shuffles on the
+compute tile separate the even and odd K values. The core accumulates in K order
+and the shim writes the FP32 rows to the GEMM output buffer. Aligned XDNA buffer
+views retain their driver handle and byte offset. Imported host pointers and
+views between four-byte boundaries use temporary aligned buffers. Every invocation
+reads the current input bytes. When the memory planner puts disjoint tensors in
+one allocation, the command carries each tensor address, the driver reserves
+the backing buffer once, and cache sync requests cover each accessed byte range.
+The Nix shell supplies Peano and MLIR-AIE at build
+time and Python submits the compiled program through `amdxdna`. [Generated tile and DMA program](../../tinygrad/renderer/xdna_direct.py) · [Raw runtime](../../tinygrad/runtime/ops_xdna.py)
+
+Run `nix develop -c python -m extra.xdna.direct_gemm_bench --pairs 5 --output /tmp/xdna-direct-gemm.json`
+for the paired projection measurements. Each timed sample includes a warm TinyJit
+replay and FP32 readback. An untimed replay checks the actual GEMM buffer handles
+and offsets. A second replay changes both inputs at the same addresses. The
+standalone graph also executes output processing after the GEMM.
+
+| M × K × N | Two-core packet | One-core direct | GEMM submissions, packet → direct |
+| --- | ---: | ---: | ---: |
+| 3 × 576 × 192 | 4.12 ms | 1.68 ms | 2 → 1 |
+| 3 × 576 × 1,536 | 22.14 ms | 5.20 ms | 9 → 1 |
+| 3 × 1,536 × 576 | 20.07 ms | 4.55 ms | 9 → 1 |
+
+All five pairs produced bit-identical outputs in both modes, including after
+the input changes. The largest absolute difference against NumPy was
+`1.67e-6`. [Benchmark](../../extra/xdna/direct_gemm_bench.py)
+
+For the model comparison, run the [eight-token SmolLM2 command](#decode-attention-over-the-live-cache-prefix)
+in two fresh processes with `XDNA_DIRECT_GEMM=1` and `0` and separate profile
+paths. The following measurements used the 17-token prompt, three-term BF16
+projections, FP32 KV cache, and capacity 1,024. Direct DMA ran first on the
+same Ryzen AI 5 340. Each process generated eight matching greedy tokens and
+passed all 49,152 CPU logits at every step (`rtol=2e-4, atol=2e-4`). The
+largest absolute difference was `4.673e-5` in both runs.
+
+| SmolLM2-135M | Packet | Direct enabled |
+| --- | ---: | ---: |
+| Prefill, 17 tokens | 42.44 s | 42.38 s |
+| Warm decode, five-token median | 6.34 s/token | 4.66 s/token |
+| Warm decode range | 6.14–6.55 s | 4.53–4.77 s |
+| Time in all dense projections, warm median | 3.19 s | 1.50 s |
+| Projection driver submissions per decode token | 1,458 | 498 |
+| All driver submissions per decode token | 3,792 | 2,832 |
+
+The renderer selected direct DMA for 210 of 211 decode projections. The
+49,152-channel vocabulary head accounted for the other 288 projection
+submissions. The 17-token prefill used the packet path throughout. With direct
+DMA enabled, generic kernels accounted for 2.07 s and 2,181 submissions per
+warm token. The next useful profile is a breakdown of those kernels by
+operation and launch count. [Phase profiler](../../examples/xdna_profile.py)
 
 ### Batching independent windows
 

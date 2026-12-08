@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ctypes, json, os, pathlib, struct, time
+from contextlib import ExitStack
 from typing import Literal
 from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
 from tinygrad.dtype import AddrSpace, dtypes
@@ -69,6 +70,8 @@ class XDNAProgram(Program['XDNADevice']):
       input_dtype = dtypes.bfloat16 if gemm_input_itemsize(g) == 2 else dtypes.float32
       if any(self.signature[role][2] != dtype for role,dtype in zip(g['roles'],(input_dtype,input_dtype,dtypes.float32))):
         raise ValueError('XDNA GEMM dtypes do not match its signature')
+      if self.meta.get('direct_gemm') and any(space != AddrSpace.GLOBAL for _,space,_,_ in self.signature):
+        raise ValueError('XDNA direct GEMM requires global operands')
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA uses a compile-time tile layout")
@@ -78,12 +81,13 @@ class XDNAProgram(Program['XDNADevice']):
       self.dev.raw.load(self.pdi, self.instructions)
       inp, out = self.dev.packet_in, self.dev.packet_out
       params = self.meta['params']
-      # Staged copies cannot preserve dependencies between aliased parameter views.
+      # Output writes can begin while another view of the same bytes is still in use.
       for i, (a, p) in enumerate(zip(args, params)):
         if p['scalar']: continue
         for b, q in zip(args[i+1:], params[i+1:]):
           if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
+      if self.meta.get('direct_gemm'): return self._direct_gemm(args,wait,timeout)
       if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
@@ -112,6 +116,34 @@ class XDNAProgram(Program['XDNADevice']):
         result = out.read(len(packet))
         for address, offset, size in transfers: ctypes.memmove(address, result[offset:offset+size], size)
       return elapsed if wait else None
+
+  def _direct_gemm(self,args,wait,timeout):
+    with ExitStack() as temps:
+      bos,views = [],[]
+      copy_out = None
+      for role in self.meta['gemm']['roles']:  # The compiled DMA sequence always takes A, B, C in this order.
+        addr,p = args[role],self.meta['params'][role]
+        size = p['buffer_size']
+        if isinstance(addr,XDNAPointer):
+          if addr.bo.device is not self.dev.raw or not addr.bo.handle or size > addr.nbytes:
+            raise ValueError('invalid XDNA GEMM buffer view')
+          if (addr.bo.address+addr.offset)%4 == 0:
+            bos.append(addr.bo)
+            views.append((addr.offset,size))
+            continue
+        # Imported host storage and halfword-aligned views need an aligned driver BO.
+        # Copy fresh input bytes on every invocation, including replay.
+        storage = self.dev.allocator.alloc(size)
+        temps.callback(self.dev.allocator.free,storage,size)
+        if p['write']: copy_out = addr,storage.buf,size
+        else: ctypes.memmove(storage.buf,addr,size)
+        bos.append(storage.meta)
+        views.append((0,size))
+      start = time.perf_counter()
+      self.dev.raw.run(bos,timeout_ms=10000 if timeout is None else timeout,views=views)
+      elapsed = time.perf_counter()-start
+      if copy_out is not None: ctypes.memmove(*copy_out)
+    return elapsed if wait else None
 
   def _window(self, args, wait, timeout):
     size,batch = self.meta['size'],self.meta['batch']
@@ -319,6 +351,17 @@ def pack_rectangle(packet:bytearray, offset:int, address:int, rows:int, cols:int
     for r in range(rows):
       dest[r*pitch:r*pitch+cols] = source[r*row_stride:r*row_stride+(cols-1)*col_stride+1:col_stride]
 
+class XDNAPointer(int):
+  """CPU-accessible address with the owning driver BO and the bounds of this view."""
+  bo:XDNABuffer
+  nbytes:int
+  offset:int
+  def __new__(cls,address:int,bo:XDNABuffer,nbytes:int,offset:int=0):
+    if offset < 0 or nbytes < 0 or offset+nbytes > bo.size: raise ValueError('XDNA pointer outside buffer')
+    ptr = int.__new__(cls,address)
+    ptr.bo,ptr.nbytes,ptr.offset = bo,nbytes,offset
+    return ptr
+
 class XDNAAllocator(HostAllocator):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     self.dev.raw.check_open()
@@ -329,7 +372,13 @@ class XDNAAllocator(HostAllocator):
       bo = self.dev.raw.alloc(size)
       assert bo.mapping is not None
       address = ctypes.addressof(ctypes.c_char.from_buffer(bo.mapping))
-      return BufferStorage(address, bo, MMIOInterface(address, size, fmt='B'))
+      return BufferStorage(XDNAPointer(address,bo,size), bo, MMIOInterface(address, size, fmt='B'))
+
+  def _offset(self, buf:int, size:int, offset:int) -> int:
+    if isinstance(buf,XDNAPointer):
+      if offset < 0 or size < 0 or offset+size > buf.nbytes: raise ValueError('XDNA view outside parent')
+      return XDNAPointer(buf+offset,buf.bo,size,buf.offset+offset)
+    return super()._offset(buf,size,offset)
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     if self.dev.raw.pid != os.getpid(): return

@@ -96,6 +96,17 @@ class TestXDNAABI(unittest.TestCase):
       with self.assertRaises(OSError): dev.run([])
     dev.unload.assert_called_once()
 
+  def test_cache_sync_retry_preserves_the_requested_view(self):
+    dev = SimpleNamespace(pid=os.getpid(),fd=123,lock=threading.RLock(),check_open=Mock(),from_sync_supported=None)
+    bo = x.XDNABuffer.__new__(x.XDNABuffer)
+    bo.device,bo.handle,bo.size,bo.mapping = dev,9,8192,bytearray(8192)
+    with patch.object(x,'ioctl',side_effect=[OSError(errno.EINVAL,'direction'),None,None]) as op:
+      bo.sync(x.FROM_DEVICE,120,288)
+      bo.sync(x.FROM_DEVICE,4360,256)
+      with self.assertRaisesRegex(ValueError,'out of bounds'): bo.sync(x.TO_DEVICE,8190,4)
+    self.assertEqual([(arg.handle,arg.direction,arg.offset,arg.size) for _,_,arg in (c.args for c in op.call_args_list)],
+                     [(9,x.FROM_DEVICE,120,288),(9,x.TO_DEVICE,120,288),(9,x.TO_DEVICE,4360,256)])
+
   def test_fork_guard(self):
     dev = x.XDNA.__new__(x.XDNA)
     dev.lock = threading.RLock()
@@ -199,6 +210,75 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_direct_gemm_views(self):
+    import numpy as np
+    from extra.xdna.bf16_bench import metadata, signature, widen
+    from tinygrad.device import Buffer, Device
+    from tinygrad.helpers import Target
+    from tinygrad.renderer import TinyELF
+    from tinygrad.renderer.xdna import XDNACompiler
+    from tinygrad.renderer.xdna_direct import render_direct_gemm
+    from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm
+    from tinygrad.runtime.ops_xdna import XDNAProgram
+    m,n,k = 3,192,576
+    meta = metadata(m,k,n)
+    meta['gemm']['tile_k'] = 192
+    meta['size'],meta['output_size'] = gemm_layout((m,n,k),2,192)[-1],gemm_output_size((m,n,k))
+    dev = Device['XDNA']
+    compiler = XDNACompiler()
+    lib = compiler.compile_cached(render_direct_gemm(meta))
+    program = XDNAProgram(dev,TinyELF(lib,'direct_views',Target('XDNA'),signature(meta)))
+    a_bytes,b_bytes,c_bytes = (p['buffer_size'] for p in meta['params'])
+    c_offset = a_bytes+32
+    shared = Buffer('XDNA',c_offset+c_bytes+28,preallocate=True)
+    weights = Buffer('XDNA',b_bytes+48,preallocate=True)
+    host = Buffer('CPU',c_bytes+64,preallocate=True)
+    b = weights.view(b_bytes,20)
+    rng = np.random.default_rng(107)
+    for staged in (False,True):
+      a = shared.view(a_bytes,14 if staged else 12)
+      c = host.view(c_bytes,28) if staged else shared.view(c_bytes,c_offset)
+      # Obtain arguments through the same allocator/view mapping used for compiled program calls.
+      args = [buf.get_buf('XDNA') for buf in (a,b,c)]
+      for _ in range(2):
+        shared.host[:] = b'\xa5'*shared.nbytes
+        host.host[:] = b'\x3c'*host.nbytes
+        weights.host[:] = b'\x79'*weights.nbytes
+        aw,bw = [(rng.normal(size=shape).astype(np.float32).view(np.uint32)>>16).astype(np.uint16) for shape in ((m,k),(n,k))]
+        a.host[:],b.host[:] = memoryview(aw).cast('B'),memoryview(bw).cast('B')
+        before = bytes(shared.as_memoryview())
+        with patch.object(dev.raw,'run',wraps=dev.raw.run) as submit: program(*args)
+        submit.assert_called_once()
+        bos, = submit.call_args.args
+        self.assertIs(bos[1],weights.meta)
+        if staged:
+          self.assertIsNot(bos[0],shared.meta)
+          self.assertIsNot(bos[0],bos[2])
+          self.assertEqual(submit.call_args.kwargs['views'],[(0,a_bytes),(20,b_bytes),(0,c_bytes)])
+          self.assertEqual(bytes(shared.as_memoryview()),before)
+        else:
+          self.assertEqual(bos,[shared.meta,weights.meta,shared.meta])
+          self.assertEqual(submit.call_args.kwargs['views'],[(12,a_bytes),(20,b_bytes),(c_offset,c_bytes)])
+        out = bytes(c.as_memoryview())
+        np.testing.assert_allclose(np.frombuffer(out,np.float32).reshape(m,n),widen(aw)@widen(bw).T,rtol=3e-4,atol=2e-4)
+        self.assertEqual(bytes(weights.as_memoryview()),b'\x79'*20+bw.tobytes()+b'\x79'*28)
+        if staged: self.assertEqual(bytes(host.as_memoryview()),b'\x3c'*28+out+b'\x3c'*36)
+        else: self.assertEqual(bytes(shared.as_memoryview()),before[:c_offset]+out+before[c_offset+c_bytes:])
+
+    # Compare with ordered scalar BF16 arithmetic on the same core, including horizontal
+    # lane groups and K chunks where a single exceptional input must disable the native multiply.
+    scalar = XDNAProgram(dev,TinyELF(compiler.compile_cached(render_gemm(meta,native_bf16=False)),'direct_scalar',Target('XDNA'),signature(meta)))
+    aw[0,191:196] = [1,0x8000,0x7f80,0x1fff,0x2000]
+    bw[27:36,207] = [0x5f7f,0x5f80,0xff80,0x7fc1,0,0x8001,1,0x2000,0x1fff]
+    output_bits = []
+    for prg in (scalar,program):
+      out_words = np.full(m*n,0x7fc0a5a5,np.uint32)
+      prg(aw.ctypes.data,bw.ctypes.data,out_words.ctypes.data)
+      output_bits.append(out_words)
+    nan = np.isnan(output_bits[0].view(np.float32))
+    np.testing.assert_array_equal(nan,np.isnan(output_bits[1].view(np.float32)))
+    np.testing.assert_array_equal(output_bits[0][~nan],output_bits[1][~nan])
+
   def check_prefix_matvec(self,channels,lengths):
     import numpy as np
     from extra.xdna.window_bench import kernel_uops
@@ -377,6 +457,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_context_cache()
     self.check_bf16()
     self.check_deep_bf16_tiles()
+    self.check_direct_gemm_views()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))
     import numpy as np

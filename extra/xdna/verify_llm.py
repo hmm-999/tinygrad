@@ -19,7 +19,7 @@ from tinygrad import Context, Tensor, TinyJit, UOp, dtypes
 from tinygrad.dtype import AddrSpace
 from tinygrad.helpers import prod
 from tinygrad.renderer.xdna_gemm import validate_gemm
-from tinygrad.runtime.ops_xdna import XDNAProgram
+from tinygrad.runtime.ops_xdna import XDNAProgram, XDNAPointer
 from examples.xdna_llm import LINEAR_MODES, REPOSITORY, REVISION, checkpoint, load_models
 from examples.xdna_profile import CATEGORIES
 from tinygrad.llm.tokenizer import SimpleTokenizer
@@ -45,8 +45,10 @@ def snapshot_gemm(program, args) -> GemmSnapshot:
     expected = dtypes.float32 if i == c or width == 4 else dtypes.bfloat16
     if space != AddrSpace.GLOBAL or dtype != expected or not all(type(d) is int and d > 0 for d in shape) or \
         prod(shape)*dtype.itemsize != p['buffer_size']: raise ValueError('GEMM verifier signature mismatch')
-    if type(address) is not int or address <= 0 or address+p['buffer_size'] > 1 << (ctypes.sizeof(ctypes.c_void_p)*8):
+    if type(address) not in (int,XDNAPointer) or address <= 0 or address+p['buffer_size'] > 1 << (ctypes.sizeof(ctypes.c_void_p)*8):
       raise ValueError('GEMM verifier requires live integer buffer addresses')
+    if isinstance(address,XDNAPointer) and (not address.bo.handle or address.bo.device is not program.dev.raw or address.nbytes < p['buffer_size']):
+      raise ValueError('GEMM verifier requires a live XDNA view covering its operand')
   for i in (a,b):
     if max(args[i],args[c]) < min(args[i]+params[i]['buffer_size'],args[c]+params[c]['buffer_size']):
       raise ValueError('GEMM verifier rejects overlapping writable buffers')

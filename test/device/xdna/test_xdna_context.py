@@ -11,7 +11,7 @@ class FakeBO:
     self.data[:len(data)] = data
     self.owner.events.append(('write',self.handle))
   def read(self,size): return bytes(self.data[:size])
-  def sync(self,direction): self.owner.events.append(('sync',self.handle,direction))
+  def sync(self,direction,offset=0,size=None): self.owner.events.append(('sync',self.handle,direction,offset,size))
   def close(self):
     if self.handle:
       self.owner.events.append(('close_bo',self.handle,self.device.fd))
@@ -159,6 +159,20 @@ class TestXDNAContextCache(unittest.TestCase):
     self.assertEqual([e[1:] for e in self.events if e[0] == 'wait'],[(ca.syncobj,1),(cb.syncobj,1),(ca.syncobj,2),(ca.syncobj,2)])
     for ctx in (ca,cb):
       self.assertEqual(struct.unpack_from('<QI',ctx.command.data,16),(ctx.instructions.address,ctx.instruction_words))
+
+  def test_two_views_use_positional_addresses_and_one_gem_reservation(self):
+    dev = self.device()
+    dev.load(*self.key('a'))
+    a,b = dev.alloc(4096),dev.alloc(4096)
+    for invalid in ([],[(0,8),(0,8),(4092,8)],[(0,8),(0,8),(-4,8)],[(2,8),(0,8),(0,8)]):
+      with self.assertRaisesRegex(ValueError,'DMA argument view'): dev.run([a,b,a],views=invalid)
+    self.events.clear()
+    dev.run([a,b,a],views=[(12,16),(20,32),(64,16)])
+    self.assertEqual(struct.unpack_from('<QQQ',dev.active.command.data,28),(a.address+12,b.address+20,a.address+64))
+    self.assertEqual([e[-1] for e in self.events if e[0]=='execute'],[(dev.active.instructions.handle,a.handle,b.handle)])
+    self.assertEqual([e[1:] for e in self.events if e[0]=='sync'],
+                     [(bo.handle,direction,off,size) for direction in (x.TO_DEVICE,x.FROM_DEVICE)
+                      for bo,off,size in ((a,12,16),(b,20,32),(a,64,16))])
 
   def test_resource_pressure_retry_is_bounded_by_idle_entries(self):
     dev = self.device(4)

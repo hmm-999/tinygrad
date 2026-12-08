@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from tinygrad import dtypes
 from tinygrad.dtype import AddrSpace
-from tinygrad.runtime.ops_xdna import XDNAProgram
+from tinygrad.runtime.ops_xdna import XDNAPointer, XDNAProgram
 from extra.xdna.verify_llm import GemmVerifier, logit_comparison, snapshot_gemm
 
 def make_program(a,b,c,shape,strides=None,bases=(0,0),axes=None,roles=(0,1,2),bf16=False):
@@ -40,6 +40,9 @@ class TestXDNAGemmSnapshot(unittest.TestCase):
     bstorage = np.concatenate((np.array([201,202,203],dtype=np.float32),b.T.ravel(),np.array([204],dtype=np.float32)))
     output = np.zeros((2,3),dtype=np.float32)
     program,args = make_program(astorage,bstorage,output,(2,3,4),[[1,2],[1,4]],bases=(2,3),roles=(2,0,1))
+    bo = SimpleNamespace(handle=1,size=full_a.nbytes,device=program.dev.raw)
+    ptr = XDNAPointer(args[2],bo,astorage.nbytes,4)
+    args = (*args[:2],ptr)
     result = snapshot_gemm(program,args)
     np.testing.assert_array_equal(result.a,a)
     np.testing.assert_array_equal(result.b,b)
@@ -47,6 +50,7 @@ class TestXDNAGemmSnapshot(unittest.TestCase):
     self.assertEqual(result.output_size,output.nbytes)
     self.assertEqual(result.input_hashes,{'a':hashlib.sha256(astorage.tobytes()).hexdigest(),
                                          'b':hashlib.sha256(bstorage.tobytes()).hexdigest()})
+    with self.assertRaisesRegex(ValueError,'live XDNA view'): snapshot_gemm(program,(*args[:2],XDNAPointer(ptr,bo,4,4)))
 
   def test_nested_axes_preserve_lexical_k_order_and_broadcast_strides(self):
     astorage = np.full(17,-99,dtype=np.float32)

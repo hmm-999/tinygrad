@@ -5,6 +5,8 @@ from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 MAX_GEMM_BATCH = 16
+DIRECT_GEMM_TILE = 32,192
+BF16_SAFE_MIN,BF16_SAFE_MAX = 0x2000,0x5f7f
 
 def gemm_input_itemsize(g):
   if 'input_dtype' not in g: return 4
@@ -22,8 +24,19 @@ def gemm_layout(shape, input_itemsize=4, tile_k=64):
 
 def gemm_output_size(shape): return round_up(min(4,shape[0])*min(32,shape[1])*4,64)
 
+def direct_gemm_eligible(meta:dict) -> bool:
+  """Layout restrictions in addition to validate_gemm's bounds and signature checks."""
+  tn,tk = DIRECT_GEMM_TILE
+  g = meta['gemm']
+  m,n,k = g['shape']
+  if (g.get('input_dtype') != 'bfloat16' or g.get('tile_k') != tk or 'k_axes' in g or g['bases'] != [0,0] or
+      not 1 <= m <= 4 or not tn <= n <= 1536 or n%tn or not tk <= k <= 1536 or k%tk): return False
+  (am,ak),bs = g['strides']
+  return ((am == k or (m == 1 and am == 0)) and ak == 1 and bs == [1,k] and
+          all(meta['params'][p]['buffer_size']==size for p,size in zip(g['roles'],(m*k*2,n*k*2,m*n*4))))
+
 def validate_gemm(meta):
-  if set(meta)-{'output_size'} != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
+  if set(meta)-{'output_size','direct_gemm'} != {'gemm','params','size','batch'}: raise ValueError('invalid XDNA GEMM metadata')
   if type(meta['batch']) is not int or not 1 <= meta['batch'] <= MAX_GEMM_BATCH: raise ValueError('invalid GEMM batch size')
   g, params = meta['gemm'], meta['params']
   if not isinstance(g,dict) or set(g)-{'k_axes','input_dtype','tile_k','compute_tiles'} != {'shape','roles','strides','bases'}:
@@ -56,6 +69,9 @@ def validate_gemm(meta):
   for i,(role,dim,stride,base) in enumerate(zip((a,b),(m,n),(g['strides'][0][0],g['strides'][1][1]),g['bases'])):
     if (base+(dim-1)*stride+sum((d-1)*s[i] for d,*s in axes)+1)*input_itemsize > params[role]['buffer_size']:
       raise ValueError('GEMM access outside buffer')
+  if 'direct_gemm' in meta:
+    if meta['direct_gemm'] is not True or g.get('compute_tiles',1) != 1 or not direct_gemm_eligible(meta):
+      raise ValueError('invalid XDNA direct GEMM layout')
 
 def reduction_axes(g): return g.get('k_axes',[[g['shape'][2],g['strides'][0][1],g['strides'][1][0]]])
 
@@ -173,7 +189,7 @@ def bf16_native_guard_source(tn:int, tk:int) -> str:
   # Native multiply flushes subnormal products and may change zero signs.
   return f'''static inline int tg_bf16_operand_ok(unsigned short word) {{
   unsigned int mag = word & 0x7fffu;
-  return mag >= 0x2000u && mag <= 0x5f7fu;
+  return mag >= 0x{BF16_SAFE_MIN:04x}u && mag <= 0x{BF16_SAFE_MAX:04x}u;
 }}
 static inline int tg_bf16_native_ok(const unsigned short *a, const unsigned short *b, const unsigned int *header) {{
   if (header[1] != 32) return 0;
@@ -187,6 +203,12 @@ static inline int tg_bf16_native_ok(const unsigned short *a, const unsigned shor
 }}
 '''
 
+def bf16_vector_row(tn:int, tk:int) -> str:
+  return f'''v32bfloat16 av = (v32bfloat16)broadcast_to_v32int16((short)a[m*{tk}+k]);
+        v32accfloat product = mul_elem_32(av,bv);
+        v32accfloat previous = (v32accfloat)*(const v32float*)(accumulator+m*{tn});
+        *(v32float*)(accumulator+m*{tn}) = (v32float)add(previous,product);'''
+
 def render_bf16_gemm(meta, native:bool) -> str:
   tm,tn,tk,aoff,boff,size = gemm_layout(meta['gemm']['shape'],2,meta['gemm'].get('tile_k',64))
   scalar = f'''for (unsigned int k=0; k<header[2]; k++)
@@ -195,10 +217,7 @@ def render_bf16_gemm(meta, native:bool) -> str:
         accumulator[m*{tn}+n] += tg_bf16(a[m*{tk}+k])*tg_bf16(b[k*{tn}+n]);'''
   # Guard every active operand before using native products. Scalar fallback
   # retains exceptional-value behavior and avoids partial-column vector reads.
-  vector_row = f'''v32bfloat16 av = (v32bfloat16)broadcast_to_v32int16((short)a[m*{tk}+k]);
-        v32accfloat product = mul_elem_32(av,bv);
-        v32accfloat previous = (v32accfloat)*(const v32float*)(accumulator+m*{tn});
-        *(v32float*)(accumulator+m*{tn}) = (v32float)add(previous,product);'''
+  vector_row = bf16_vector_row(tn,tk)
   vector = f'''if (tg_bf16_native_ok(a,b,header)) {{
     for (unsigned int k=0; k<header[2]; k++) {{
       v32bfloat16 bv = *(const v32bfloat16*)(b+k*{tn});
@@ -230,11 +249,7 @@ def render_bf16_gemm(meta, native:bool) -> str:
     {scalar}
   }}'''
   native = native and tn == 32
-  source = ('#include <aie2pintrin.h>\n'+bf16_native_guard_source(tn,tk) if native else '')+f'''static inline float tg_bf16(unsigned short bits) {{
-  union {{ unsigned int u; float f; }} value = {{(unsigned int)bits<<16}};
-  return value.f;
-}}
-static float accumulator[{tm*tn}] __attribute__((aligned(64)));
+  source = bf16_gemm_preamble(tn,tk,native)+f'''static float accumulator[{tm*tn}] __attribute__((aligned(64)));
 extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
   const unsigned int *header = (const unsigned int*)in;
   const unsigned short *a = (const unsigned short*)(in+{aoff}), *b = (const unsigned short*)(in+{boff});
@@ -246,6 +261,13 @@ extern "C" void tinygrad_kernel(const unsigned char *in, unsigned char *out) {{
 }}
 '''
   return json.dumps({**meta,'source':source},sort_keys=True)
+
+def bf16_gemm_preamble(tn:int, tk:int, native:bool) -> str:
+  return ('#include <aie2pintrin.h>\n'+bf16_native_guard_source(tn,tk) if native else '')+'''static inline float tg_bf16(unsigned short bits) {
+  union { unsigned int u; float f; } value = {(unsigned int)bits<<16};
+  return value.f;
+}
+'''
 
 def render_gemm(meta, native_bf16:bool=True) -> str:
   if gemm_input_itemsize(meta['gemm']) == 2: return render_bf16_gemm(meta,native_bf16)
