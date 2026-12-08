@@ -112,9 +112,11 @@ def main():
   parser.add_argument('--verify',action='store_true',help='compare every full logit vector and greedy token against CPU')
   parser.add_argument('--profile',nargs='?',type=pathlib.Path,const=pathlib.Path('xdna-profile.json'),metavar='JSON',
                       help='save per-phase host timings and validation as JSON; XDNA also includes raw-runtime breakdowns')
+  parser.add_argument('--profile-packing',action='store_true',help='include separate BF16 activation and weight packing timings in the XDNA profile')
   args = parser.parse_args()
   if args.tokens < 1 or not 1 <= args.max_context <= 1024: parser.error('tokens must be positive and max-context must be in [1,1024]')
   device = Target.parse(args.device).device
+  if args.profile_packing and (args.profile is None or device != 'XDNA'): parser.error('--profile-packing requires --profile and the XDNA device')
   if device not in ('XDNA','AMD','CPU'): parser.error('this comparison supports XDNA, AMD, or CPU targets')
   path = args.model or checkpoint()
   tok = SimpleTokenizer.from_hf(path,preset='smollm')
@@ -145,13 +147,15 @@ def main():
                   'renderer':type(dev.renderer).__name__,'interface':type(dev.iface).__name__ if hasattr(dev,'iface') else None}
       if device == 'XDNA':
         from tinygrad.renderer.xdna import XDNA_MATVEC
-        hardware.update(context_cache=dev.raw.context_cache,requested_gemm_mode=getenv('XDNA_GEMM_MODE','scalar'),prefix_matvec=bool(XDNA_MATVEC))
+        from tinygrad.runtime.ops_xdna import XDNA_BF16_PANELS
+        hardware.update(context_cache=dev.raw.context_cache,requested_gemm_mode=getenv('XDNA_GEMM_MODE','scalar'),
+                        prefix_matvec=bool(XDNA_MATVEC),bf16_panels=bool(XDNA_BF16_PANELS))
     profile = XDNAProfile(args.profile,{'model':REPOSITORY,'revision':REVISION,'model_path':str(path), **hardware,
                                       'max_context':max_context,'kv_dtype':args.kv_dtype,'prompt_tokens':len(tokens),
                                       'prompt':args.prompt,'linear_dtype':args.linear_dtype,'accumulation_dtype':'float32',
                                       'requested_tokens':args.tokens,'verify':args.verify,
                                       'bf16_linear_count':sum(isinstance(layer,BF16Linear) for block in actual.blk for layer in vars(block).values())+
-                                                          int(isinstance(actual.output,BF16Linear))})
+                                                          int(isinstance(actual.output,BF16Linear))},profile_packing=args.profile_packing)
   print(f'Prompt: {args.prompt!r} ({len(tokens)} tokens, context capacity {max_context})',flush=True)
   position,generated = 0,[]
   for step in range(args.tokens):

@@ -9,7 +9,7 @@ from tinygrad.helpers import Target
 from tinygrad.renderer import Compiler, TinyELF
 from tinygrad.renderer.xdna import XDNARenderer
 from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm, validate_gemm
-from tinygrad.runtime.ops_xdna import XDNAProgram, pack_rectangle
+from tinygrad.runtime.ops_xdna import XDNAProgram, gemm_output_tiles, pack_rectangle
 from tinygrad.runtime.support.xdna import XDNA
 from tinygrad.uop.ops import KernelInfo, Ops, UOp
 from test.device.xdna import test_xdna
@@ -256,6 +256,48 @@ class TestXDNABF16(unittest.TestCase):
         pack_rectangle(packet,3,ctypes.addressof(source)+3,rows,cols,rs,cs,pitch,itemsize=2)
         self.assertEqual(packet,expected)
         self.assertEqual(bytes(source),source_bytes)
+
+  def test_bf16_panels_reuse_one_transpose_across_output_rows(self):
+    import numpy as np
+    m,n,k = 9,69,195
+    g = {'shape':[m,n,k],'input_dtype':'bfloat16','strides':[[k+2,1],[1,k]],'bases':[7,3],'compute_tiles':2}
+    # Both the host address and the two nonzero GEMM bases are independent offsets.
+    storage = bytearray([0xa7])*(1+2*(3+n*k)+11)
+    address = ctypes.addressof(ctypes.c_char.from_buffer(storage))+1
+    weights = np.ndarray((n,k),np.uint16,storage,offset=1+2*3)
+    rng = np.random.default_rng(43)
+    original_read = ctypes.string_at
+    expected_reads = [(address+2*(3+c*k),2*min(32,n-c)*k) for c in range(0,n,32)]
+    for _ in range(2):
+      weights[:] = rng.integers(0,65536,weights.shape,dtype=np.uint16)
+      weights[0,:6] = [0,0x8000,1,0x7f80,0xff81,0x7fc1]
+      before = bytes(storage)
+      def checked_read(ptr,size):
+        self.assertIn((ptr,size),expected_reads)
+        return original_read(ptr,size)
+      with Context(XDNA_BF16_PANELS=1), patch('tinygrad.runtime.ops_xdna.ctypes.string_at',side_effect=checked_read) as read:
+        seen = []
+        for row,rows,abase,bbase,columns in gemm_output_tiles(g,None,address,4,32,192):
+          self.assertEqual((rows,abase,bbase),(min(4,m-row),7+row*(k+2),3))
+          for lane,col,cols,panel in columns:
+            seen.append((row,lane,col))
+            expected = np.zeros((k,32),np.uint16)
+            expected[:,:cols] = weights[col:col+cols].T
+            self.assertEqual(bytes(panel),expected.tobytes())
+        self.assertEqual([call.args for call in read.call_args_list],expected_reads)
+      self.assertCountEqual(seen,[(r,c//32%2,c) for r in range(0,m,4) for c in range(0,n,32)])
+      self.assertEqual(bytes(storage),before)
+
+  def test_bf16_panel_fallbacks(self):
+    for label,k,strides,axes,enabled in (('disabled',576,[1,576],None,0),('short K',64,[1,64],None,1),
+                                         ('row major',576,[67,1],None,1),('padded columns',576,[1,577],None,1),
+                                         ('split K',576,[1,576],[[3,192,192],[192,1,1]],1),('scratch limit',2049,[1,2049],None,1)):
+      g = {'shape':[5,67,k],'input_dtype':'bfloat16','strides':[[k,1],strides],'bases':[0,0],'compute_tiles':2}
+      if axes is not None: g['k_axes'] = axes
+      with self.subTest(layout=label), Context(XDNA_BF16_PANELS=enabled):
+        with patch('tinygrad.runtime.ops_xdna.pack_bf16_panel',side_effect=AssertionError): tiles = list(gemm_output_tiles(g,None,0,4,32,min(192,k)))
+        self.assertEqual([(r,cols[0][1]) for r,_,_,_,cols in tiles],[(0,0),(0,64),(4,0),(4,64)])
+        self.assertTrue(all(panel is None for *_,cols in tiles for *_,panel in cols))
 
   def test_split_bf16_gemm_runtime_to_compiled_scalar_packets(self):
     for compact,tiles in ((False,1),(True,1),(True,2)):

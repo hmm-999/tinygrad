@@ -3,7 +3,7 @@ import ctypes, json, os, pathlib, struct, time
 from typing import Literal
 from tinygrad.device import Compiled, Program, HostAllocator, BufferStorage, BufferSpec, MMIOInterface
 from tinygrad.dtype import AddrSpace, dtypes
-from tinygrad.helpers import ceildiv, prod, unwrap, getenv
+from tinygrad.helpers import ContextVar, ceildiv, prod, unwrap, getenv
 from tinygrad.renderer import TinyELF
 from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
@@ -12,6 +12,8 @@ from tinygrad.renderer.xdna_matvec import validate_matvec
 from tinygrad.renderer.xdna_window import evaluate, validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
+
+XDNA_BF16_PANELS = ContextVar('XDNA_BF16_PANELS',1)
 
 def unpack_kernel(lib:bytes):
   if len(lib) < 17 or lib[:5] != b'XDNA\x01': raise ValueError("invalid XDNA executable")
@@ -204,10 +206,7 @@ class XDNAProgram(Program['XDNADevice']):
     output_size = self.meta.get('output_size',size)
     a,b,c = (args[i] for i in g['roles'])
     (am,ak),(bk,bn) = g['strides']
-    m,n,_ = g['shape']
-    if mv is not None:
-      rows_iter = ((h,1,evaluate(mv['bases'][0],(),(h,)),evaluate(mv['bases'][1],(),(h,))) for h in range(mv['shape'][0]))
-    else: rows_iter = ((r,min(tm,m-r),g['bases'][0]+r*am,g['bases'][1]) for r in range(0,m,tm))
+    n = g['shape'][1]
     batch = self.meta['batch']
     inp,out = (self.dev.packet_in,self.dev.packet_out) if batch == 1 else (self.dev.batch_in,self.dev.batch_out)
     # The driver syncs whole buffer objects. A batch of compact FP32 result
@@ -232,26 +231,62 @@ class XDNAProgram(Program['XDNADevice']):
           begin = slot*output_size+r*tn*4
           ctypes.memmove(c+4*((row+r)*n+col),result[begin:begin+cols*4],cols*4)
       return duration
-    for row,rows,abase,bbase in rows_iter:
-      for first_col in range(0,n,tn*compute_tiles):
-        # Each tile owns a contiguous slice of the DMA batch and its own K
-        # accumulator. A missing column block leaves that tile's slots zero.
-        columns = [(lane*per_tile,col,min(tn,n-col)) for lane,col in enumerate(range(first_col,min(n,first_col+tn*compute_tiles),tn))]
-        for ki,(ashift,bshift,depth,reset) in enumerate(reduction_tiles(g,tk)):
-          for lane_base,col,cols in columns:
-            slot = lane_base+used
-            base = slot*size
-            struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
-            pack_rectangle(packet,base+aoff,a+itemsize*(abase+ashift),rows,depth,am,ak,tk,itemsize)
+    for row,rows,abase,bbase,columns in gemm_output_tiles(g,mv,b,tm,tn,tk):
+      for ki,(ashift,bshift,depth,reset) in enumerate(reduction_tiles(g,tk)):
+        for lane,col,cols,panel in columns:
+          slot = lane*per_tile+used
+          base = slot*size
+          struct.pack_into('<4I',packet,base,rows,cols,depth,int(reset))
+          pack_rectangle(packet,base+aoff,a+itemsize*(abase+ashift),rows,depth,am,ak,tk,itemsize)
+          if panel is None:
             pack_rectangle(packet,base+boff,b+itemsize*(bbase+bshift+col*bn),depth,cols,bk,bn,tn,itemsize)
-            if ki+1 == k_packets: finished.append((slot,row,col,rows,cols))
-          used += 1
-          if used == per_tile:
-            elapsed += dispatch()
-            packet,used,finished = bytearray(size*batch),0,[]
+          else:
+            start,length = bshift*tn*2,depth*tn*2
+            packet[base+boff:base+boff+length] = panel[start:start+length]
+          if ki+1 == k_packets: finished.append((slot,row,col,rows,cols))
+        used += 1
+        if used == per_tile:
+          elapsed += dispatch()
+          packet,used,finished = bytearray(size*batch),0,[]
     # Unused packets have zero headers: no multiply, accumulator reset, or result.
     if used: elapsed += dispatch()
     return elapsed if wait else None
+
+def pack_bf16_panel(address:int, k:int, cols:int, pitch:int) -> memoryview:
+  """Transpose adjacent BF16 weight columns into the row-major layout consumed by the tile."""
+  if k < 1 or not 0 < cols <= pitch: raise ValueError('invalid XDNA BF16 panel dimensions')
+  source = ctypes.string_at(address,2*k*cols)
+  packed = bytearray(2*k*pitch)
+  for col in range(cols):
+    start,end = 2*k*col,2*k*(col+1)
+    # Copy both bytes separately with bulk strided slices. This also copies NaN payloads verbatim.
+    packed[2*col::2*pitch] = source[start:end:2]
+    packed[2*col+1::2*pitch] = source[start+1:end:2]
+  return memoryview(packed)
+
+def gemm_output_tiles(g,mv,b,tm,tn,tk):
+  m,n,k = g['shape']
+  lanes = g.get('compute_tiles',1)
+  def column_groups(weight_address:int|None=None):
+    for first in range(0,n,tn*lanes):
+      group = []
+      for lane,col in enumerate(range(first,min(n,first+tn*lanes),tn)):
+        cols = min(tn,n-col)
+        panel = pack_bf16_panel(weight_address+2*col*k,k,cols,tn) if weight_address is not None else None
+        group.append((lane,col,cols,panel))
+      yield group
+  if (XDNA_BF16_PANELS and g.get('input_dtype') == 'bfloat16' and k > tk and tn > 1 and len(reduction_axes(g)) == 1 and g['strides'][1] == [1,k] and
+      2*k*tn*lanes <= MAX_PACKET_BYTES*MAX_GEMM_BATCH):
+    # Visit all independent output rows while the same weight panels are live.
+    # Only validated dense columns are adjacent in host memory. Their first element may have a nonzero base.
+    abase,bbase = g['bases']
+    for columns in column_groups(b+2*bbase):
+      for r in range(0,m,tm): yield r,min(tm,m-r),abase+r*g['strides'][0][0],bbase,columns
+  else:
+    if mv is not None: rows = ((h,1,evaluate(mv['bases'][0],(),(h,)),evaluate(mv['bases'][1],(),(h,))) for h in range(mv['shape'][0]))
+    else: rows = ((r,min(tm,m-r),g['bases'][0]+r*g['strides'][0][0],g['bases'][1]) for r in range(0,m,tm))
+    for row,count,abase,bbase in rows:
+      for columns in column_groups(): yield row,count,abase,bbase,columns
 
 STORAGE_FORMATS:dict[int,Literal['B','H','I','Q']] = {1:'B',2:'H',4:'I',8:'Q'}
 

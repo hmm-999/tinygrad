@@ -797,6 +797,70 @@ of five samples each). Both used the same 4,608 packets. Outputs matched
 bit-for-bit across layouts and passed the NumPy comparison, including after
 replacing both activations and weights.
 
+### Packing BF16 projection weights on the host
+
+SmolLM2 stores a projection as consecutive output channels, each containing K
+BF16 weights. The AIE kernel consumes up to 32 channels at the same K position.
+The runtime used to transpose one packet's worth of weights on every visit to
+an output tile. A 51-row prefill has 13 groups of up to four output rows, so
+it could read and rearrange the same weights 13 times in a single projection.
+
+The host now packs all K positions for up to 32 adjacent channels together,
+then copies contiguous slices of that panel into the usual packets. Each of
+the two active tiles gets its own panel. The runtime visits every output row
+group for those channels before moving to the next channels. Every output
+element sees the same activations and weights in the original reduction order.
+On the next projection call it reads the current weights again. The program
+accepts mutable tensors, including weights changed in place between JIT replays.
+
+The panel path requires dense transposed BF16 columns, one reduction axis and
+multiple K packets. The packed payload per column group is capped at 256 KiB.
+Split axes, padded column strides and larger groups use the general packet
+packer. The temporary source and packed bytes live on the host. The NPU still
+receives all active weights and performs all projection arithmetic.
+
+Run the [17-token SmolLM2 comparison](#decode-attention-over-the-live-cache-prefix)
+with grouped attention enabled in both processes. Vary `XDNA_BF16_PANELS=0`
+or `1` and use a separate `--profile` file for each run. Add `--profile-packing` in a
+second comparison to record source bytes, calls and host packing time for
+each dense BF16 operand. The weight-panel timer includes reading and
+transposing the source. Later panel-to-packet copies appear in program wall
+time. `source_bytes` counts repeated source reads, so it can exceed the size
+of the model weights.
+
+On the 17-token SmolLM2 prompt, each layout generated the same eight tokens.
+All 49,152 logits per step passed the CPU comparison at `rtol=2e-4, atol=2e-4`,
+with a largest absolute difference of 0.00004673. The ordinary profile
+produced the following timings in one fresh process per layout.
+
+| Raw XDNA, three-term BF16 | Packet transpose | Reusable host panel |
+| --- | ---: | ---: |
+| Prefill wall time, 17 tokens | 53.31 s | 41.45 s |
+| Decode wall time, median of five warm replays | 6.20 s/token | 6.10 s/token |
+| Warm replay range | 6.06–6.75 s | 6.04–6.44 s |
+| Time in 211 projections, warm median | 3.41 s | 3.11 s |
+| Projection submissions per warm replay | 1,458 | 1,458 |
+
+Prefill includes setup or compilation needed by its process. The decode ranges
+overlap. A single-token step has three activation rows that already fit in one
+row group, which limits opportunities to reuse weights across row groups.
+
+Repeating the comparison in reverse order with `--profile-packing` gave these
+source measurements. All eight CPU checks passed in each diagnostic run.
+
+| BF16 weight preparation | Packet transpose | Reusable host panel |
+| --- | ---: | ---: |
+| Prefill source bytes | 2,816,999,424 | 268,959,744 |
+| Prefill packing calls | 229,248 | 6,396 |
+| Prefill packing time | 14.43 s | 0.93 s |
+| Source bytes per decode token | 268,959,744 | 268,959,744 |
+| Packing calls per decode token | 21,888 | 6,396 |
+| Decode packing time, warm median | 1.41 s | 0.86 s |
+
+Activation packing took 0.14 s per warm replay in both modes. The diagnostic
+timers measure host preparation. DMA traffic and NPU execution are reflected
+in the full-program timings.
+
 ### Batching independent windows
 
 Window kernels now stream up to sixteen packets through one DMA submission,

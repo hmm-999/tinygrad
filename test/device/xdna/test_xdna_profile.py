@@ -1,6 +1,9 @@
 import contextlib, io, json, pathlib, tempfile, threading, unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from examples.xdna_profile import XDNAProfile
+from tinygrad.renderer.xdna_gemm import gemm_layout
+from tinygrad.runtime import ops_xdna
 from tinygrad.runtime.ops_xdna import XDNAProgram
 from tinygrad.runtime.support.xdna import XDNA
 
@@ -138,6 +141,61 @@ class TestXDNAProfile(unittest.TestCase):
     self.assertIn('Could not save XDNA profile',error.__notes__[0])
     self.assertEqual((XDNAProgram.__call__,XDNA.load,XDNA.run),original)
     self.assertFalse(profile.active)
+
+  def test_bf16_source_packing_counts_completed_operands(self):
+    shape = (3,64,576)
+    aoff,boff,size = gemm_layout(shape,2,192)[3:]
+    bf16,fp32 = self.program('gemm'),self.program('gemm')
+    bf16.meta['gemm'].update(input_dtype='bfloat16',shape=shape,tile_k=192)
+    token = object()
+    def rectangle(packet,offset,address,rows,cols,row_stride,col_stride,pitch,itemsize):
+      self.now += 1
+      return token
+    def panel(address,k,cols,pitch):
+      self.now += 4
+      if address < 0: raise ValueError('failed panel')
+      return token
+    def pack():
+      # Use the same source address and put two weight rectangles before the activation.
+      for offset,rows,cols in ((3*size+boff,2,3),(size+boff,4,2),(2*size+aoff,1,5)):
+        self.assertIs(ops_xdna.pack_rectangle(None,offset,19,rows,cols,1,7,32,itemsize=2),token)
+      self.assertIs(ops_xdna.pack_bf16_panel(19,7,3,pitch=32),token)
+    def call(program,fail=False):
+      if fail: ops_xdna.pack_bf16_panel(-1,7,3,32)
+      if program is bf16:
+        fp32()
+        with ThreadPoolExecutor(max_workers=1) as pool: pool.submit(pack).result()
+      pack()
+    profile = XDNAProfile(self.path,{},profile_packing=True)
+    with patch.object(ops_xdna,'pack_rectangle',rectangle), patch.object(ops_xdna,'pack_bf16_panel',panel), \
+         patch.object(XDNAProgram,'__call__',call), contextlib.redirect_stdout(io.StringIO()):
+      with profile.phase('decode'):
+        bf16()
+        pack()  # outside an XDNA program
+      with self.assertRaisesRegex(ValueError,'failed panel'), profile.phase('failed'): bf16(fail=True)
+      self.assertIs(ops_xdna.pack_rectangle,rectangle)
+      self.assertIs(ops_xdna.pack_bf16_panel,panel)
+      ordinary = XDNAProfile(self.path,{})
+      with ordinary.phase('ordinary'):
+        self.assertIs(ops_xdna.pack_rectangle,rectangle)
+        self.assertIs(ops_xdna.pack_bf16_panel,panel)
+    passed,failed = profile.report['phases']
+    self.assertEqual(passed['bf16_packing'],{
+      'weight_rectangle':{'calls':2,'source_bytes':28,'wall_s':2.0},
+      'activation_rectangle':{'calls':1,'source_bytes':10,'wall_s':1.0},
+      'weight_panel':{'calls':1,'source_bytes':42,'wall_s':4.0}})
+    self.assertEqual(failed['status'],'error')
+    self.assertTrue(all(v == {'calls':0,'source_bytes':0,'wall_s':0.0} for v in failed['bf16_packing'].values()))
+    self.assertNotIn('bf16_packing',ordinary.report['phases'][0])
+
+  def test_packing_cli_requires_xdna_profile(self):
+    from examples.xdna_llm import main
+    for args in (['--profile-packing'],['--profile','--profile-packing','--device','CPU']):
+      stderr = io.StringIO()
+      with self.subTest(args=args), patch('sys.argv',['xdna_llm',*args]), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as caught:
+        main()
+      self.assertEqual(caught.exception.code,2)
+      self.assertIn('--profile-packing requires --profile and the XDNA device',stderr.getvalue())
 
   def test_validation_is_recorded_separately_without_changing_phase_timings(self):
     profile = XDNAProfile(self.path,{})

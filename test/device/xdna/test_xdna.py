@@ -248,10 +248,10 @@ class TestXDNAHardware(unittest.TestCase):
     import numpy as np
     from extra.xdna.bf16_bench import metadata, signature
     from tinygrad.device import Device
-    from tinygrad.helpers import Target
+    from tinygrad.helpers import Context, Target, ceildiv
     from tinygrad.renderer import TinyELF
     from tinygrad.renderer.xdna import XDNACompiler
-    from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, render_gemm
+    from tinygrad.renderer.xdna_gemm import gemm_layout, gemm_output_size, gemm_packet_count, render_gemm
     from tinygrad.runtime.ops_xdna import XDNAProgram
     m,k,n = 5,576,195  # partial M/N tiles and reductions spanning two DMA submissions
     dev,compiler = Device['XDNA'],XDNACompiler()
@@ -266,8 +266,9 @@ class TestXDNAHardware(unittest.TestCase):
       lib = compiler.compile_cached(render_gemm(meta,native_bf16=native))
       programs.append(XDNAProgram(dev,TinyELF(lib,'deep_tile',Target('XDNA'),signature(meta))))
     rng = np.random.default_rng(314)
+    a,b = (np.empty(shape,np.uint16) for shape in ((m,k),(n,k)))
     for exceptional in (False,True,False):
-      a,b = [(rng.normal(size=shape).astype(np.float32).view(np.uint32)>>16).astype(np.uint16) for shape in ((m,k),(n,k))]
+      for words in (a,b): words[:] = rng.normal(size=words.shape).astype(np.float32).view(np.uint32)>>16
       if exceptional:
         a[1,143:148] = [0,0x8000,1,0x2000,0x5f80]
         b[3:8,150] = [0x7f80,0xff80,0x7fc1,0x8001,0]
@@ -279,11 +280,16 @@ class TestXDNAHardware(unittest.TestCase):
         guard = bytes(range(64))
         staging = dev.packet_out if 'output_size' in program.meta else dev.batch_out
         staging.write(guard,end)
-        program(a.ctypes.data,b.ctypes.data,output[1:-1].ctypes.data)
+        with Context(XDNA_BF16_PANELS=int(program is not programs[0])), patch.object(dev.raw,'run',wraps=dev.raw.run) as run:
+          program(a.ctypes.data,b.ctypes.data,output[1:-1].ctypes.data)
+        self.assertEqual(run.call_count,ceildiv(gemm_packet_count(program.meta['gemm']),program.meta['batch']))
         self.assertEqual(staging.read(len(guard),end),guard)
         np.testing.assert_array_equal(output[[0,-1]],1234.5)
         results.append(output[1:-1])
       scalar = results[0]
+      if not exceptional:
+        aw,bw = ((words.astype(np.uint32)<<16).view(np.float32) for words in (a,b))
+        np.testing.assert_allclose(scalar.reshape(m,n),aw@bw.T,rtol=3e-4,atol=2e-4)
       for deep in results[1:]:
         np.testing.assert_array_equal(np.isnan(scalar),np.isnan(deep))
         mask = ~np.isnan(scalar)
