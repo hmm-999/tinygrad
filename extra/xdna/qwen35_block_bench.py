@@ -26,7 +26,7 @@ def check_step(block,actual,reference):
   arrays = {'output':actual,'conv_state':block.conv_state.numpy()[0],'recurrent_state':block.recurrent_state.numpy()[0]}
   return {k:compare(v,reference[k],k) for k,v in arrays.items()}
 
-def audit(run):
+def audit(run, *, packed_projections=12, recurrent_updates=2):
   from tinygrad.runtime.ops_xdna import XDNAProgram
   raw = Device['XDNA'].raw
   original,submit = XDNAProgram.__call__,raw.run
@@ -45,8 +45,9 @@ def audit(run):
     wall[category] += time.perf_counter()-begin
     return ret
   with patch.object(raw,'run',counted),patch.object(XDNAProgram,'__call__',program): run()
-  if programs['q4k_gemv']!=12 or submissions['q4k_gemv']!=12: raise AssertionError(f'expected six packed projections per token, got {submissions}')
-  expected_delta = 2 if getenv('XDNA_GATED_DELTA',1) else 0
+  if programs['q4k_gemv']!=packed_projections or submissions['q4k_gemv']!=packed_projections:
+    raise AssertionError(f'expected {packed_projections} packed projections, got {submissions}')
+  expected_delta = recurrent_updates if getenv('XDNA_GATED_DELTA',1) else 0
   if programs['gated_delta']!=expected_delta or submissions['gated_delta']!=expected_delta:
     raise AssertionError(f'expected {expected_delta} fused state updates, got {submissions}')
   return {'program_calls':dict(programs),'raw_submissions':dict(submissions),'audited_program_wall_s':dict(wall),
