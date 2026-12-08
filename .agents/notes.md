@@ -6,6 +6,7 @@ This fork runs tinygrad's LLM through the Linux `amdxdna` driver. The goal is fa
 | --- | --- |
 | [Backend design](xdna-design.md) | How a tensor operation reaches the NPU, what the runtime owns, and which limits matter when changing it. |
 | [Measurements and checkpoints](xdna-measurements.md) | Which model, precision, prompt and timing produced each result, how to repeat it, and where time remains. |
+| [Matched models on XDNA and FLM](xdna-matched-models.md) | Same-weight Qwen3 benchmark, CPU logit checks, model availability by precision, and the quantized SmolLM2 failure. |
 | [BF16 weight packing](xdna-weight-packing.md) | Host source-byte counts, model timings, and the command to reproduce the packing comparison. |
 | [IRON, the ONNX bridge and direct DMA](xdna-upstream.md) | Pinned source paths and the original raw three-buffer hardware probe. |
 | [Direct BF16 matmul](xdna-direct-gemm.md) | How dense tensor operations bind driver buffers, how shared allocations work, and what changed in model decode. |

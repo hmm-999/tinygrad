@@ -1,0 +1,318 @@
+{
+  "date": "2026-12-07",
+  "hardware": "AMD Ryzen AI 5 340, AIE2P NPU",
+  "tinygrad_backend_commit": "8e05d9d36",
+  "flm_version": "1.0.14",
+  "tinygrad_settings": {
+    "context": 1024,
+    "kv": "FP32",
+    "greedy": true,
+    "tokens": 8,
+    "rtol": 0.0002,
+    "atol": 0.0002
+  },
+  "qwen": {
+    "checkpoint": "Qwen3-0.6B",
+    "bf16_revision": "60b85c0e3d8fe0f6474f406922a26d12aca4550d",
+    "bf16_sha256": "6bbe7c978ab2dab9f4e70c040ef4ad53928cacf3d24bc5dc7252aff93be92386",
+    "flm_q4nx_sha256": "db8dec4dff653817218ff920c5d25d28d1805512906485e654f03980053fa667",
+    "repacked_q4_1_sha256": "3f721d3220e83568c5bd59a415f5074d0e8ddf504e19f0da8297f259ad135cc4",
+    "rendered_prompt": "<|im_start|>system\n<|im_end|>\n<|im_start|>user\nParis is the capital of France. Berlin is the capital of Germany. Rome is the<|im_end|>\n<|im_start|>assistant\n",
+    "input_ids": [
+      151644,
+      8948,
+      198,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      59604,
+      374,
+      279,
+      6722,
+      315,
+      9625,
+      13,
+      19846,
+      374,
+      279,
+      6722,
+      315,
+      9856,
+      13,
+      21718,
+      374,
+      279,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+    ],
+    "cpu_bf16_ids": [
+      151667,
+      198,
+      32313,
+      11,
+      279,
+      1196,
+      9733,
+      12095
+    ],
+    "cpu_quant_ids": [
+      151667,
+      198,
+      32313,
+      11,
+      279,
+      1196,
+      374,
+      10161
+    ],
+    "flm_quant_retokenized_ids": [
+      151667,
+      198,
+      32313,
+      11,
+      279,
+      1196,
+      374,
+      10161
+    ],
+    "flm_generated_text": "<think>\nOkay, the user is asking",
+    "xdna": {
+      "q4_1": {
+        "status": "failed",
+        "phase": "prefill",
+        "error": "NotImplementedError: XDNA window needs nonnegative bounded shifts",
+        "steps": []
+      },
+      "bf16": {
+        "status": "failed",
+        "phase": "prefill",
+        "error": "NotImplementedError: XDNA window needs nonnegative bounded shifts",
+        "steps": []
+      },
+      "q4_1_fp32_embedding_control": {
+        "status": "failed",
+        "phase": "prefill",
+        "error": "NotImplementedError: XDNA window needs nonnegative bounded shifts",
+        "steps": []
+      }
+    },
+    "flm": {
+      "argv": [
+        "flm",
+        "serve",
+        "qwen3:0.6b",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18272",
+        "--ctx-len",
+        "1024",
+        "--prefix-cache-mb",
+        "0",
+        "--prefix-slots",
+        "0",
+        "--pmode",
+        "performance"
+      ],
+      "request": {
+        "model": "qwen3:0.6b",
+        "prompt": "Paris is the capital of France. Berlin is the capital of Germany. Rome is the",
+        "think": true,
+        "max_tokens": 8,
+        "temperature": 0,
+        "top_k": 1,
+        "top_p": 1,
+        "repetition_penalty": 1,
+        "frequency_penalty": 0,
+        "presence_penalty": 0,
+        "stream": false
+      },
+      "runs": [
+        {
+          "warmup": true,
+          "wall_s": 0.5624026970035629,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.476,
+          "prefill_tokens_s": 63.09,
+          "completion_tokens": 8,
+          "decode_s": 0.082,
+          "advertised_decode_tokens_s": 97.83,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 85.60125,
+          "kv": 37,
+          "capacity": 1024
+        },
+        {
+          "warmup": false,
+          "wall_s": 0.49865790599869797,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.408,
+          "prefill_tokens_s": 73.46,
+          "completion_tokens": 8,
+          "decode_s": 0.068,
+          "advertised_decode_tokens_s": 116.82,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 102.2175,
+          "kv": 37,
+          "capacity": 1024
+        },
+        {
+          "warmup": false,
+          "wall_s": 0.5103051690020948,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.413,
+          "prefill_tokens_s": 72.6,
+          "completion_tokens": 8,
+          "decode_s": 0.068,
+          "advertised_decode_tokens_s": 117.95,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 103.20625,
+          "kv": 37,
+          "capacity": 1024
+        },
+        {
+          "warmup": false,
+          "wall_s": 0.49375966699881246,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.398,
+          "prefill_tokens_s": 75.46,
+          "completion_tokens": 8,
+          "decode_s": 0.068,
+          "advertised_decode_tokens_s": 118.1,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 103.33749999999999,
+          "kv": 37,
+          "capacity": 1024
+        },
+        {
+          "warmup": false,
+          "wall_s": 0.5149003580008866,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.419,
+          "prefill_tokens_s": 71.55,
+          "completion_tokens": 8,
+          "decode_s": 0.068,
+          "advertised_decode_tokens_s": 116.88,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 102.27,
+          "kv": 37,
+          "capacity": 1024
+        },
+        {
+          "warmup": false,
+          "wall_s": 0.5119549039955018,
+          "cached_tokens": 0,
+          "prompt_tokens": 30,
+          "prefill_s": 0.415,
+          "prefill_tokens_s": 72.3,
+          "completion_tokens": 8,
+          "decode_s": 0.068,
+          "advertised_decode_tokens_s": 116.96,
+          "decode_forward_count": 7,
+          "decode_forwards_s": 102.33999999999999,
+          "kv": 37,
+          "capacity": 1024
+        }
+      ],
+      "warm_medians": {
+        "prefill_s": 0.413,
+        "prefill_tokens_s": 72.6,
+        "decode_s": 0.068,
+        "advertised_decode_tokens_s": 116.96,
+        "decode_forwards_s": 102.33999999999999,
+        "request_wall_s": 0.5103051690020948
+      },
+      "timing_convention": "Server decode_s is rounded milliseconds. FLM reports eight completions / its seven timed lm_engine.forward calls. decode_forwards_s rescales the printed rate by 7/8. First token is sampled during prefill."
+    }
+  },
+  "smollm2": {
+    "checkpoint": "HuggingFaceTB/SmolLM2-135M-Instruct",
+    "prompt": "Paris is the capital of France. Berlin is the capital of Germany. Rome is the",
+    "input_ids": [
+      38634,
+      314,
+      260,
+      3575,
+      282,
+      4649,
+      30,
+      11452,
+      314,
+      260,
+      3575,
+      282,
+      4521,
+      30,
+      7268,
+      314,
+      260
+    ],
+    "bf16": {
+      "source_revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+      "backend_commit": "016b0c16c",
+      "projection_mode": "bfloat16-residual",
+      "cpu_verified_steps": 8,
+      "vocab_size": 49152,
+      "prefill_s": 42.38,
+      "warm_decode_s": [
+        4.7,
+        4.6,
+        4.77,
+        4.53,
+        4.66
+      ],
+      "median_warm_decode_s": 4.66
+    },
+    "q4_k_m": {
+      "gguf_repo": "bartowski/SmolLM2-135M-Instruct-GGUF",
+      "revision": "09816acd5d99df7be770d85ea30822623dab342c",
+      "sha256": "2e8040ceae7815abe0dcb3540b9995eaa1fa0d2ca9e797d0a635ae4433c68c2d",
+      "ggml_type_counts": {
+        "8": 15,
+        "0": 61,
+        "14": 14,
+        "6": 166,
+        "12": 16
+      },
+      "cpu_ids": [
+        3575,
+        282,
+        7158,
+        30,
+        7042,
+        314,
+        260,
+        3575
+      ],
+      "xdna_status": "failed",
+      "xdna_first_step": {
+        "step": 1,
+        "phase": "prefill",
+        "token": 3575,
+        "text": " capital",
+        "seconds": 200.38470497899834,
+        "max_abs_error": 0.697662353515625,
+        "token_match": true,
+        "allclose": false
+      },
+      "subnormal_scale_control": {
+        "changed_scale_count": 14,
+        "prefill_token": 3575,
+        "max_abs_error_against_original_gguf": 0.6976497173309326,
+        "max_abs_index": 38772,
+        "outside_tolerance": 48964,
+        "actual_npu_reported_max_abs_error_against_original_gguf": 0.697662353515625
+      }
+    }
+  }
+}
