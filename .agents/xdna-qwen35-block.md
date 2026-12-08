@@ -41,4 +41,6 @@ git show 67b5b6faaf886f44d8b70e4086fede1ea9946a7d:tinygrad/renderer/xdna_window.
 cd "$scratch"
 ```
 
-The next model check is blocks 0–3 in sequence. Blocks 1 and 2 reuse the recurrent architecture with their own weights and state. Block 3 adds full attention with its own key/value cache. A remaining performance target in block 0 is the separate 262,144-element state assignment after the fused update. The generic program splits that copy into 130 packets per token. [Model graph](../tinygrad/llm/model.py)
+The subsequent model check reached all 24 blocks and the vocabulary head. [Greedy generation results](xdna-qwen35-generation.md)
+
+The first four blocks exercise two kinds of persistent state. Blocks 1 and 2 reuse the recurrent architecture with their own weights and state. Block 3 adds full attention with its own key/value cache. A remaining performance target in block 0 is the separate 262,144-element state assignment after the fused update. The generic program splits that copy into 130 packets per token. [Model graph](../tinygrad/llm/model.py)

@@ -7,6 +7,7 @@ This fork runs tinygrad's LLM through the Linux `amdxdna` driver. The goal is fa
 | [Backend design](xdna-design.md) | How a tensor operation reaches the NPU, what the runtime owns, and which limits matter when changing it. |
 | [Measurements and checkpoints](xdna-measurements.md) | Which model, precision, prompt and timing produced each result, how to repeat it, and where time remains. |
 | [Matched models on XDNA and FLM](xdna-matched-models.md) | Same-weight Qwen3 benchmark, CPU logit checks, model availability by precision, and the quantized SmolLM2 failure. |
+| [Qwen3.5-2B text generation](xdna-qwen35-generation.md) | How to generate with all 24 blocks and the packed vocabulary head, verify logits, and reproduce scalar/vector timings. |
 | [Stateful Qwen3.5-2B block](xdna-qwen35-block.md) | Consecutive chat tokens, verified recurrent and convolution state, and the measured effect of fusion and input packing. |
 | [Qwen3.5-2B feed-forward block](xdna-qwen35-mlp.md) | Packed vector kernel, complete gated MLP, CPU error and the measured cost of the program cache. |
 | [Qwen3.5-2B projections](xdna-qwen35-projections.md) | How verified four-bit and BF16 projections run for the same real 2B layer, and which work still precedes full generation. |
