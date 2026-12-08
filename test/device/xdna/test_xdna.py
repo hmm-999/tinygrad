@@ -238,6 +238,17 @@ class TestXDNAHardware(unittest.TestCase):
       vector = q4k_gemv(a,weights,implementation='vector').numpy()
       self.assertTrue(np.isfinite(scalar).all())
       np.testing.assert_array_equal(vector,scalar)
+    # Give output 0 an exact unit weight for the final feature of the first 256-value chunk.
+    # A single FP32-only bit there must prevent the shortened BF16 product for that chunk.
+    tiles[0,0,4608:4610].view('<u2')[:] = 0x3f80
+    tiles[0,0,4672:4674] = 0
+    tiles[0,0,7*32] = 1
+    tiles[0,0,512+255*16] = 1
+    weights = Tensor(tiles.copy(),device='XDNA')
+    for value in (np.float32(-1.0078125),np.nextafter(np.float32(1),np.float32(2))):
+      x = np.zeros(2048,dtype=np.float32)
+      x[255] = value
+      self.assertEqual(q4k_gemv(Tensor(x,device='XDNA'),weights).numpy()[0],value)
 
   def check_direct_gemm_views(self):
     import numpy as np
