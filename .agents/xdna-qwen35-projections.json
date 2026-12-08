@@ -1,0 +1,304 @@
+{
+  "device": "AMD Ryzen AI 5 340 AIE2P",
+  "code_commit": "15adc1701",
+  "flm_checkpoint_sha256": "cb07e36b8997f1ee680317b46fb6b3ded1544ddbc54d44404d4d3a4a84ca1ee2",
+  "up_q4k_one_core": {
+    "tensor": "model.layers.0.mlp.up_proj.weight",
+    "shape_nk": [
+      6144,
+      2048
+    ],
+    "cores": 1,
+    "input": "seeded FP32, seed 42",
+    "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+    "weight_layout": "FLM Q4_K",
+    "packed_bytes": 7274496,
+    "packed_sha256": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+    "output_sha256": "7c9cb25a279fdbb29a4fedd587e6f1fdddd87f30d19c05793a5495979d443a7b",
+    "warmup_calls": 3,
+    "submissions_per_replay": 1,
+    "reference": "FLOAT64 dot of decoded checkpoint values",
+    "rtol": 0.0002,
+    "atol": 0.0002,
+    "max_abs_errors": {
+      "warmup_0": 2.0910993538958422e-06,
+      "warmup_1": 2.0910993538958422e-06,
+      "warmup_2": 2.0910993538958422e-06,
+      "audited": 2.0910993538958422e-06,
+      "replay_0": 2.0910993538958422e-06,
+      "replay_1": 2.0910993538958422e-06,
+      "replay_2": 2.0910993538958422e-06,
+      "replay_3": 2.0910993538958422e-06,
+      "replay_4": 2.0910993538958422e-06,
+      "impulse": 0.0,
+      "changed_weights": 0.0
+    },
+    "timing": "warm synchronous TinyJit replay including FP32 readback",
+    "wall_s": [
+      1.5690156600030605,
+      1.5685128280019853,
+      1.5686089920054656,
+      1.5684057329999632,
+      1.5682235240019509
+    ],
+    "median_s": 1.5685128280019853
+  },
+  "up_q4k_four_cores": {
+    "tensor": "model.layers.0.mlp.up_proj.weight",
+    "shape_nk": [
+      6144,
+      2048
+    ],
+    "cores": 4,
+    "input": "seeded FP32, seed 42",
+    "input_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+    "weight_layout": "FLM Q4_K",
+    "packed_bytes": 7274496,
+    "packed_sha256": "fc27c61a9c5494b171f0924d1fd79cda62d6f6dd77140049dc2dc09ae8d4fcb3",
+    "output_sha256": "7c9cb25a279fdbb29a4fedd587e6f1fdddd87f30d19c05793a5495979d443a7b",
+    "warmup_calls": 3,
+    "submissions_per_replay": 1,
+    "reference": "FLOAT64 dot of decoded checkpoint values",
+    "rtol": 0.0002,
+    "atol": 0.0002,
+    "max_abs_errors": {
+      "warmup_0": 2.0910993538958422e-06,
+      "warmup_1": 2.0910993538958422e-06,
+      "warmup_2": 2.0910993538958422e-06,
+      "audited": 2.0910993538958422e-06,
+      "replay_0": 2.0910993538958422e-06,
+      "replay_1": 2.0910993538958422e-06,
+      "replay_2": 2.0910993538958422e-06,
+      "replay_3": 2.0910993538958422e-06,
+      "replay_4": 2.0910993538958422e-06,
+      "impulse": 0.0,
+      "changed_weights": 0.0
+    },
+    "timing": "warm synchronous TinyJit replay including FP32 readback",
+    "wall_s": [
+      0.3934047520015156,
+      0.39348297900141915,
+      0.3935157089945278,
+      0.3934757340030046,
+      0.39399839600082487
+    ],
+    "median_s": 0.39348297900141915
+  },
+  "qkv_q4k_four_cores": {
+    "tensor": "model.layers.0.linear_attn.qkv_proj.weight",
+    "shape_nk": [
+      6144,
+      2048
+    ],
+    "cores": 4,
+    "input": "token 248045 (<|im_start|>), CPU reconstructed input RMSNorm, BF16 widened to FP32",
+    "input_sha256": "439f6e4672fddc0dff0b4814eff6c07d1421bdc690b1c09801b7562a4e9fb8a5",
+    "weight_layout": "FLM Q4_K",
+    "packed_bytes": 7274496,
+    "packed_sha256": "7d5d752373767e6aed5f176aec922ef86781d89ca35226e227fa1cdabd6eab6f",
+    "output_sha256": "ebd255d692b6ee1d7b24e304b0c929c6f220160feec81c1be170b78c1b8dbaff",
+    "warmup_calls": 3,
+    "submissions_per_replay": 1,
+    "reference": "FLOAT64 dot of decoded checkpoint values",
+    "rtol": 0.0002,
+    "atol": 0.0002,
+    "max_abs_errors": {
+      "warmup_0": 1.1916330549865961e-05,
+      "warmup_1": 1.1916330549865961e-05,
+      "warmup_2": 1.1916330549865961e-05,
+      "audited": 1.1916330549865961e-05,
+      "replay_0": 1.1916330549865961e-05,
+      "replay_1": 1.1916330549865961e-05,
+      "replay_2": 1.1916330549865961e-05,
+      "replay_3": 1.1916330549865961e-05,
+      "replay_4": 1.1916330549865961e-05,
+      "impulse": 0.0,
+      "changed_weights": 0.0
+    },
+    "timing": "warm synchronous TinyJit replay including FP32 readback",
+    "wall_s": [
+      0.3932538709996152,
+      0.39367308800137835,
+      0.3936873439961346,
+      0.39311923700006446,
+      0.3930744319950463
+    ],
+    "median_s": 0.3932538709996152
+  },
+  "qwen_bf16_source": {
+    "url": "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc/model.safetensors-00001-of-00001.safetensors",
+    "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+    "key": "model.language_model.layers.0.mlp.up_proj.weight",
+    "shape": [
+      6144,
+      2048
+    ],
+    "dtype": "BF16",
+    "byte_start": 1109664784,
+    "byte_end_exclusive": 1134830608,
+    "sha256": "e603e29e2effc8e110dca2d2b1d20a5b9fe399ef7d4c48c289a9febb95472f5e"
+  },
+  "bf16_seeded_paired": {
+    "qwen35_up": {
+      "direct": {
+        "median_s": 0.018677715997910127,
+        "times_s": [
+          0.018724315996223595,
+          0.018579994000901934,
+          0.01851092300057644,
+          0.018677715997910127,
+          0.019046508001338225
+        ],
+        "projection_submissions": 1,
+        "graph_submissions": 5,
+        "max_abs_error": 3.814697265625e-06,
+        "max_abs_error_after_weight_change": 3.337860107421875e-06
+      },
+      "staged": {
+        "median_s": 0.5715170610055793,
+        "times_s": [
+          0.5866701389968512,
+          0.5703100329992594,
+          0.5831752409940236,
+          0.5715170610055793,
+          0.5695494300016435
+        ],
+        "projection_submissions": 384,
+        "graph_submissions": 388,
+        "max_abs_error": 3.814697265625e-06,
+        "max_abs_error_after_weight_change": 3.337860107421875e-06
+      }
+    },
+    "qwen35_up_residual": {
+      "direct": {
+        "median_s": 0.04949404600483831,
+        "times_s": [
+          0.04896129100234248,
+          0.04955368399532745,
+          0.05162263799866196,
+          0.04949404600483831,
+          0.049016663993825205
+        ],
+        "projection_submissions": 1,
+        "graph_submissions": 11,
+        "max_abs_error": 3.5762786865234375e-06,
+        "max_abs_error_after_weight_change": 3.6954879760742188e-06
+      },
+      "staged": {
+        "median_s": 0.6290009900039877,
+        "times_s": [
+          0.6290009900039877,
+          0.6330904150017886,
+          0.6275460389952059,
+          0.6054651669983286,
+          0.6346973140025511
+        ],
+        "projection_submissions": 384,
+        "graph_submissions": 394,
+        "max_abs_error": 3.5762786865234375e-06,
+        "max_abs_error_after_weight_change": 3.6954879760742188e-06
+      }
+    }
+  },
+  "bf16_checkpoint_paired": {
+    "qwen35_up": {
+      "direct": {
+        "median_s": 0.02344993500446435,
+        "times_s": [
+          0.02320664100261638,
+          0.023224885000672657,
+          0.023668175999773666,
+          0.02344993500446435,
+          0.023582411995448638
+        ],
+        "projection_submissions": 1,
+        "graph_submissions": 6,
+        "max_abs_error": 1.4098332030698657e-06,
+        "max_abs_error_after_weight_change": 1.4098332030698657e-06,
+        "activation_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+        "weight_sha256": "e603e29e2effc8e110dca2d2b1d20a5b9fe399ef7d4c48c289a9febb95472f5e",
+        "max_abs_vs_fp32_input": 0.002371992770076714,
+        "rms_vs_fp32_input": 0.0006294083078013504,
+        "output_sha256": [
+          "8e831280551f0b2bcab86c7836a9ec8189a8bd950935f70354b7d2e3606f37fb",
+          "29e63f6a37744ec19781dc86906b089907f8ff55a2cf42c44d87efe6e43efbda"
+        ]
+      },
+      "staged": {
+        "median_s": 0.5635934589954559,
+        "times_s": [
+          0.5337298109952826,
+          0.5366112209958374,
+          0.5635934589954559,
+          0.5917555149935652,
+          0.5697409720014548
+        ],
+        "projection_submissions": 384,
+        "graph_submissions": 389,
+        "max_abs_error": 1.4098332030698657e-06,
+        "max_abs_error_after_weight_change": 1.4098332030698657e-06,
+        "activation_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+        "weight_sha256": "e603e29e2effc8e110dca2d2b1d20a5b9fe399ef7d4c48c289a9febb95472f5e",
+        "max_abs_vs_fp32_input": 0.002371992770076714,
+        "rms_vs_fp32_input": 0.0006294083078013504,
+        "output_sha256": [
+          "8e831280551f0b2bcab86c7836a9ec8189a8bd950935f70354b7d2e3606f37fb",
+          "29e63f6a37744ec19781dc86906b089907f8ff55a2cf42c44d87efe6e43efbda"
+        ]
+      }
+    },
+    "qwen35_up_residual": {
+      "direct": {
+        "median_s": 0.09084155500022462,
+        "times_s": [
+          0.09234612000000197,
+          0.09018042100069579,
+          0.09181905100558652,
+          0.09064666799531551,
+          0.09084155500022462
+        ],
+        "projection_submissions": 1,
+        "graph_submissions": 34,
+        "max_abs_error": 1.3855321199240933e-06,
+        "max_abs_error_after_weight_change": 1.3855321199240933e-06,
+        "activation_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+        "weight_sha256": "e603e29e2effc8e110dca2d2b1d20a5b9fe399ef7d4c48c289a9febb95472f5e",
+        "max_abs_vs_fp32_input": 1.3855321199240933e-06,
+        "rms_vs_fp32_input": 1.5093493749687843e-07,
+        "output_sha256": [
+          "19ee087a39bcbe936a6fbb8550119fe8beeb95a939fa45ac47181e37c734fe00",
+          "513fd90152db7b4977fe22bc69781af4e23c5d18a9b58b9fe523c274ecde3f61"
+        ]
+      },
+      "staged": {
+        "median_s": 2.6847676409961423,
+        "times_s": [
+          2.6741381419997197,
+          2.6847676409961423,
+          2.7066872010036604,
+          2.716260206994775,
+          2.676742206000199
+        ],
+        "projection_submissions": 384,
+        "graph_submissions": 417,
+        "max_abs_error": 1.3855321199240933e-06,
+        "max_abs_error_after_weight_change": 1.3855321199240933e-06,
+        "activation_sha256": "b50cd6ec605dbecaeaef9711d7f391e85a6d5cd73f708c443ddedcedc490c2db",
+        "weight_sha256": "e603e29e2effc8e110dca2d2b1d20a5b9fe399ef7d4c48c289a9febb95472f5e",
+        "max_abs_vs_fp32_input": 1.3855321199240933e-06,
+        "rms_vs_fp32_input": 1.5093493749687843e-07,
+        "output_sha256": [
+          "19ee087a39bcbe936a6fbb8550119fe8beeb95a939fa45ac47181e37c734fe00",
+          "513fd90152db7b4977fe22bc69781af4e23c5d18a9b58b9fe523c274ecde3f61"
+        ]
+      }
+    }
+  },
+  "cpu_weight_precision_delta": {
+    "cpu": "FP64 dot of each stored weight matrix against the identical original seeded FP32 activation",
+    "max_abs_diff": 0.11624675820723956,
+    "rms_diff": 0.027233909035672636,
+    "bf16_output_rms": 0.3735930606449079,
+    "relative_rms_diff": 0.0728972561445885
+  }
+}
