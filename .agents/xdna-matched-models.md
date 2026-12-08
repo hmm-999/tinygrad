@@ -36,6 +36,12 @@ For Qwen3-0.6B, FLM prefills 41 tokens and feeds the four fixed non-thinking suf
 
 To repeat, use the CPU and XDNA commands below with the Qwen3-0.6B files, the string at `.linked_list_model_check["qwen3_0.6b"].tinygrad_rendered_prompt`, fresh reference and output paths, and `--tokens 24`. For FLM use the saved `flm_q4.request` or `flm_q4_k.request` under the respective model with the corresponding serve tag. The installed catalog contained 62 AIE2P entries. Only EmbeddingGemma-300M carries the unquantized label, and it returns embeddings. [Pinned FLM catalog](https://raw.githubusercontent.com/ROCm/FastFlowLM/v1.0.14/src/model_list.json)
 
+## Coverage of the Qwen3.5-2B shapes
+
+Only FLM has generated with the installed 2B Q4_K checkpoint in these measurements. On tinygrad CPU, `safe_load` reads its 356 stored tensors. The first feed-forward up projection occupies a byte tensor shaped `[192, 8, 4736]` in FLM's packed layout. Passing that same file to `Transformer.from_gguf` raises `ValueError: Invalid GGUF format!` before model execution. The lossless 0.6B converter covers Q4_1 and requires that specific checkpoint.
+
+On backend revision `4948a9b47`, a host-side check called `direct_gemm_eligible` for one decode row with contiguous BF16 operands. The selector accepted both feed-forward directions for SmolLM2 (576 ↔ 1,536) and rejected both for Qwen3-0.6B (1,024 ↔ 3,072) and Qwen3.5-2B (2,048 ↔ 6,144). This checks the direct BF16 schedule’s coverage. A native four-bit projection also needs the appropriate weight layout and arithmetic. The SmolLM2 DMA comparison measured elapsed time and submission counts. Establishing a DRAM bandwidth ceiling would require a bandwidth measurement. [Selection rules](../tinygrad/renderer/xdna_gemm.py) · [Model measurements](xdna-direct-gemm.md#measured-model) · [Qwen3.5-2B configuration](https://huggingface.co/Qwen/Qwen3.5-2B/blob/main/config.json)
+
 ## Reproduce
 
 Run in `nix develop` from the fork root. Set `bf16` to the pinned Qwen BF16 GGUF above. Use a fresh output directory.
