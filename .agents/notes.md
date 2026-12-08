@@ -7,7 +7,8 @@ This fork runs tinygrad's LLM through the Linux `amdxdna` driver. The goal is fa
 | [Backend design](xdna-design.md) | How a tensor operation reaches the NPU, what the runtime owns, and which limits matter when changing it. |
 | [Measurements and checkpoints](xdna-measurements.md) | Which model, precision, prompt and timing produced each result, how to repeat it, and where time remains. |
 | [Matched models on XDNA and FLM](xdna-matched-models.md) | Same-weight Qwen3 benchmark, CPU logit checks, model availability by precision, and the quantized SmolLM2 failure. |
-| [Guarded Q/K/V row packing](xdna-qwen35-row-packing.md) | Current complete-model timing and a measured compiler optimization for masked, disjoint reads. |
+| [Direct pointwise streaming and affine batches](xdna-qwen35-streaming.md) | Current decode timings, direct BO transfers, the precision check for FFN fusion and cache measurements. |
+| [Guarded Q/K/V row packing](xdna-qwen35-row-packing.md) | Complete-model timing and a measured compiler optimization for masked, disjoint reads. |
 | [In-place state and four-tile decode](xdna-qwen35-state-updates.md) | Recurrent-state update latency, state-copy removal and matched one/four-tile measurements. |
 | [Qwen3.5-2B text generation](xdna-qwen35-generation.md) | How to generate with all 24 blocks and the packed vocabulary head, verify logits, and reproduce scalar/vector timings. |
 | [Stateful Qwen3.5-2B block](xdna-qwen35-block.md) | Consecutive chat tokens, verified recurrent and convolution state, and the measured effect of fusion and input packing. |
