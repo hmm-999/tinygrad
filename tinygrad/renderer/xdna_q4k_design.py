@@ -61,11 +61,13 @@ def packed_gemv_design(n:int, k:int, cores:int, tile_bytes:int, symbol:str) -> s
     outs = ', '.join(f'@result{i}' for i in range(cores))
     fifos += [f'    aie.objectfifo.link [@weights] -> [{ins}] ([] {[i*tile_words for i in range(cores)]})',
               f'    aie.objectfifo.link [{outs}] -> [@result] ({[i*32 for i in range(cores)]} [])']
-    # Each packed tile is 1,184 words. The shim's inner strided dimension is
-    # limited to 1,023, so split the tile into two halves. Reuse one BD after
-    # its completion for each set of adjacent output row groups.
-    half = tile_words//2
-    w_sizes = f'[{chunks},{cores},2,{half}][{tile_words},{chunks*tile_words},{half},1]'
+    # The shim's inner strided dimension is limited to 1,023 words. Q4_K uses
+    # two groups of 592 words and Q8_0 uses four groups of 544 contiguous words.
+    width = tile_words
+    while width > 1023:
+      if width%2: raise ValueError('packed XDNA weight tile needs equal DMA segments')
+      width //= 2
+    w_sizes = f'[{chunks},{cores},{tile_words//width},{width}][{tile_words},{chunks*tile_words},{width},1]'
     weight_dma = '\n'.join(
       f'      aiex.npu.dma_memcpy_nd(%w[0,0,0,{row*cores*chunks*tile_words}]{w_sizes}) '
       f'{{metadata = @weights, id = 1 : i64, issue_token = true}} : {weights}\n      aiex.npu.dma_wait {{symbol = @weights}}'

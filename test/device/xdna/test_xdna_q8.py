@@ -13,7 +13,7 @@ def inputs(n):
   return tiles,dense,rng.standard_normal(2048,dtype=np.float32)
 
 class TestXDNAQ8(unittest.TestCase):
-  @Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0)
+  @Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0,XDNA_Q8_CORES=1)
   def test_geometry_and_descriptor(self):
     x = Tensor.empty(2048,device='XDNA')
     for n in (32,512,2048):
@@ -38,6 +38,31 @@ class TestXDNAQ8(unittest.TestCase):
     vector = json.loads(call.body.src[2].arg)
     self.assertEqual(vector['implementation'],'vector')
     self.assertIn('signed_codes',vector['source'])
+
+  @Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0,XDNA_Q8_CORES=4)
+  def test_four_core_dma_interleaves_whole_tiles(self):
+    x = Tensor.empty(2048,device='XDNA')
+    for n in (128,512,2048):
+      w = Tensor.empty(n//32,8,8704,device='XDNA',dtype=dtypes.uint8)
+      call, = q8_gemv(x,w).schedule_linear().src
+      spec = json.loads(call.body.src[2].arg)
+      spec.pop('source')
+      design = spec.pop('design')
+      validate_q8(spec)
+      self.assertEqual(spec['cores'],4)
+      self.assertEqual(design.count('aie.core('),4)
+      for row in range(n//128):
+        self.assertIn(f'%w[0,0,0,{row*4*8*2176}][8,4,4,544][2176,17408,544,1]',design)
+      self.assertIn('([] [0, 2176, 4352, 6528])',design)
+      self.assertIn('([0, 32, 64, 96] [])',design)
+    call, = q8_gemv(x,w,implementation='scalar').schedule_linear().src
+    self.assertEqual(json.loads(call.body.src[2].arg)['design'].count('aie.core('),1)
+    for n in (32,64,96,160):
+      w = Tensor.empty(n//32,8,8704,device='XDNA',dtype=dtypes.uint8)
+      call, = q8_gemv(x,w).schedule_linear().src
+      self.assertEqual(json.loads(call.body.src[2].arg)['design'].count('aie.core('),1)
+    for cores in (2,4,True):
+      with self.subTest(cores=cores), self.assertRaisesRegex(ValueError,'cores'): q8_gemv(x,w,cores=cores)
 
   @unittest.skipUnless(shutil.which('clang++'),'requires host C++ compiler')
   def test_scalar_matches_signed_per_group_products(self):

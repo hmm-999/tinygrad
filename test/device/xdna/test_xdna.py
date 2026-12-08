@@ -225,6 +225,15 @@ class TestXDNAHardware(unittest.TestCase):
       expected = weights.astype(np.float64) @ activation.astype(np.float64)
       np.testing.assert_allclose(result,expected,rtol=3e-5,atol=5e-3)
 
+    # Two groups of four tiles exercise row reordering and reuse of the weight DMA descriptor.
+    four_tiles,dense,values = inputs(256)
+    four_weights = Tensor(four_tiles,device='XDNA').realize()
+    activation = Tensor(values,device='XDNA').realize()
+    one = q8_gemv(activation,four_weights,cores=1).numpy()
+    four = q8_gemv(activation,four_weights,cores=4).numpy()
+    np.testing.assert_array_equal(four,one)
+    np.testing.assert_allclose(four,dense.astype(np.float64) @ values.astype(np.float64),rtol=3e-5,atol=5e-3)
+
     # Each of the eight chunks takes the scalar range guard, first on an activation and then on a BF16 scale.
     for extreme_activation in (True,False):
       a = x.copy()
