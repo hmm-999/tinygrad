@@ -5,7 +5,7 @@ from tinygrad.helpers import ceildiv, getenv, prod, round_up
 from tinygrad.uop.ops import Ops, UOp
 
 MAX_GEMM_BATCH = 16
-DIRECT_GEMM_TILE = 32,192
+DIRECT_GEMM_COLS = 32
 BF16_SAFE_MIN,BF16_SAFE_MAX = 0x2000,0x5f7f
 
 def gemm_input_itemsize(g):
@@ -26,11 +26,12 @@ def gemm_output_size(shape): return round_up(min(4,shape[0])*min(32,shape[1])*4,
 
 def direct_gemm_eligible(meta:dict) -> bool:
   """Layout restrictions in addition to validate_gemm's bounds and signature checks."""
-  tn,tk = DIRECT_GEMM_TILE
   g = meta['gemm']
   m,n,k = g['shape']
-  if (g.get('input_dtype') != 'bfloat16' or g.get('tile_k') != tk or 'k_axes' in g or g['bases'] != [0,0] or
-      not 1 <= m <= 4 or not tn <= n <= 1536 or n%tn or not tk <= k <= 1536 or k%tk): return False
+  tn,tk = DIRECT_GEMM_COLS,g.get('tile_k',64)
+  # The full activation resides in one <=16 KiB FIFO. A 32-channel weight tile fits in one bank for either depth.
+  if (g.get('input_dtype') != 'bfloat16' or tk not in (64,192) or 'k_axes' in g or g['bases'] != [0,0] or
+      not 1 <= m <= 4 or not tn <= n <= 6144 or n%tn or not 192 <= k <= 2048 or k%tk): return False
   (am,ak),bs = g['strides']
   return ((am == k or (m == 1 and am == 0)) and ak == 1 and bs == [1,k] and
           all(meta['params'][p]['buffer_size']==size for p,size in zip(g['roles'],(m*k*2,n*k*2,m*n*4))))

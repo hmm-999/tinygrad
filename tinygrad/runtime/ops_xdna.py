@@ -10,6 +10,7 @@ from tinygrad.renderer.xdna import XDNARenderer, MAX_PACKET_BYTES
 from tinygrad.renderer.xdna_gemm import MAX_GEMM_BATCH, gemm_input_itemsize, gemm_layout, reduction_axes, reduction_tiles, validate_gemm
 from tinygrad.renderer.xdna_gather import gather_layout, validate_gather
 from tinygrad.renderer.xdna_matvec import validate_matvec
+from tinygrad.renderer.xdna_q4k import validate_q4k
 from tinygrad.renderer.xdna_window import evaluate, validate_window, window_steps
 from tinygrad.runtime.support.xdna import XDNA, XDNABuffer
 from tinygrad.uop.ops import to_max_shape
@@ -21,6 +22,9 @@ def unpack_kernel(lib:bytes):
   nm, np, ni = struct.unpack_from('<III', lib, 5)
   if not nm or not np or not ni or ni%4 or 17+nm+np+ni != len(lib): raise ValueError("invalid XDNA executable lengths")
   meta = json.loads(lib[17:17+nm])
+  if isinstance(meta,dict) and 'q4k_gemv' in meta:
+    validate_q4k(meta)
+    return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
   if isinstance(meta,dict) and 'matvec' in meta:
     validate_matvec(meta)
     return meta, lib[17+nm:17+nm+np], lib[17+nm+np:]
@@ -72,6 +76,9 @@ class XDNAProgram(Program['XDNADevice']):
         raise ValueError('XDNA GEMM dtypes do not match its signature')
       if self.meta.get('direct_gemm') and any(space != AddrSpace.GLOBAL for _,space,_,_ in self.signature):
         raise ValueError('XDNA direct GEMM requires global operands')
+    if 'q4k_gemv' in self.meta and any(space != AddrSpace.GLOBAL or dtype != dt for (_,space,dtype,_),dt in
+                                      zip(self.signature,(dtypes.float32,dtypes.float32,dtypes.uint8))):
+      raise ValueError("XDNA Q4_K GEMV requires global FP32 output, FP32 activation and packed uint8 weights")
 
   def __call__(self, *args, global_size=(1,1,1), local_size=(1,1,1), wait=False, timeout=None):
     if global_size != (1,1,1) or local_size != (1,1,1): raise ValueError("XDNA uses a compile-time tile layout")
@@ -87,7 +94,7 @@ class XDNAProgram(Program['XDNADevice']):
         for b, q in zip(args[i+1:], params[i+1:]):
           if not q['scalar'] and (p['write'] or q['write']) and max(a,b) < min(a+p['buffer_size'], b+q['buffer_size']):
             raise ValueError("XDNA overlapping writable parameter views are unsupported")
-      if self.meta.get('direct_gemm'): return self._direct_gemm(args,wait,timeout)
+      if self.meta.get('direct_gemm') or 'q4k_gemv' in self.meta: return self._direct_gemm(args,wait,timeout)
       if 'gemm' in self.meta or 'matvec' in self.meta: return self._gemm(args,wait,timeout)
       if 'gather' in self.meta: return self._gather(args,wait,timeout)
       if 'window' in self.meta: return self._window(args,wait,timeout)
@@ -121,7 +128,8 @@ class XDNAProgram(Program['XDNADevice']):
     with ExitStack() as temps:
       bos,views = [],[]
       copy_out = None
-      for role in self.meta['gemm']['roles']:  # The compiled DMA sequence always takes A, B, C in this order.
+      roles = (1,2,0) if 'q4k_gemv' in self.meta else self.meta['gemm']['roles']
+      for role in roles:  # The compiled DMA sequence always takes A, B, C in this order.
         addr,p = args[role],self.meta['params'][role]
         size = p['buffer_size']
         if isinstance(addr,XDNAPointer):

@@ -1,0 +1,85 @@
+"""One-column decode, sharding adjacent output row groups and preserving each row's K order."""
+
+def q4k_core_count(n:int, k:int, cores:int|None=None) -> int:
+  if type(n) is not int or type(k) is not int or k != 2048 or n%32 or not 32 <= n <= 6144:
+    raise ValueError("XDNA Q4_K GEMV requires K=2048 and 32..6144 output channels in groups of 32")
+  if cores is None: return 4 if n%128 == 0 else 1
+  if type(cores) is not int or cores not in (1,4) or n%(32*cores):
+    raise ValueError("XDNA Q4_K GEMV requires one or four cores and equal groups of 32 rows per core")
+  return cores
+
+def q4k_design(n:int, k:int, cores:int|None=None) -> str:
+  cores = q4k_core_count(n,k,cores)
+  rows,chunks = n//(cores*32),k//256
+  tile_words = 4736//4
+  a,b,c = f'memref<{k}xf32>',f'memref<{tile_words}xi32>','memref<32xf32>'
+  weight_words = rows*cores*chunks*tile_words
+  weights,result = f'memref<{weight_words}xi32>',f'memref<{n}xf32>'
+  core_names = [f'%core{i}' for i in range(cores)]
+  declarations = [f'    {core} = aie.tile(0, {2+i})' for i,core in enumerate(core_names)]
+  fifos = [f'    aie.objectfifo @activation(%shim, {{{", ".join(core_names)}}}, 1 : i32) : !aie.objectfifo<{a}>']
+  if cores > 1:
+    declarations.append('    %mem = aie.tile(0, 1)')
+    fifos += [f'    aie.objectfifo @weights(%shim, {{%mem}}, 2 : i32) : !aie.objectfifo<memref<{cores*tile_words}xi32>>',
+              f'    aie.objectfifo @result(%mem, {{%shim}}, 2 : i32) : !aie.objectfifo<memref<{cores*32}xf32>>']
+  core_loops = []
+  for lane,core in enumerate(core_names):
+    incoming,outgoing = (f'@weights{lane}',f'@result{lane}') if cores > 1 else ('@weights','@result')
+    peer = '%mem' if cores > 1 else '%shim'
+    fifos += [f'    aie.objectfifo {incoming}({peer}, {{{core}}}, 2 : i32) : !aie.objectfifo<{b}>',
+              f'    aie.objectfifo {outgoing}({core}, {{{peer}}}, 1 : i32) : !aie.objectfifo<{c}>']
+    core_loops.append(f'''    aie.core({core}) {{
+      %zero = arith.constant 0 : index
+      %one = arith.constant 1 : index
+      %rows = arith.constant {rows} : index
+      %chunks = arith.constant {chunks} : index
+      %end = arith.constant 9223372036854775807 : index
+      scf.for %call = %zero to %end step %one {{
+        %a = aie.objectfifo.acquire @activation(Consume, 1) : {a}
+        scf.for %row = %zero to %rows step %one {{
+          %c = aie.objectfifo.acquire {outgoing}(Produce, 1) : {c}
+          func.call @q4k_reset(%c) : ({c}) -> ()
+          scf.for %chunk = %zero to %chunks step %one {{
+            %q = arith.index_cast %chunk : index to i32
+            %b = aie.objectfifo.acquire {incoming}(Consume, 1) : {b}
+            func.call @q4k_accumulate(%a, %b, %c, %q) : ({a}, {b}, {c}, i32) -> ()
+            aie.objectfifo.release {incoming}(Consume, 1)
+          }}
+          aie.objectfifo.release {outgoing}(Produce, 1)
+        }}
+        aie.objectfifo.release @activation(Consume, 1)
+      }}
+      aie.end
+    }} {{stack_size = 8192 : i32}}''')
+  if cores > 1:
+    # Each memory-tile weight object contains one K tile for each participating core.
+    ins = ', '.join(f'@weights{i}' for i in range(cores))
+    outs = ', '.join(f'@result{i}' for i in range(cores))
+    fifos += [f'    aie.objectfifo.link [@weights] -> [{ins}] ([] {[i*tile_words for i in range(cores)]})',
+              f'    aie.objectfifo.link [{outs}] -> [@result] ({[i*32 for i in range(cores)]} [])']
+    # Each packed tile is 1,184 words. The shim's inner strided dimension is
+    # limited to 1,023, so split the tile into two halves. Reuse one BD after
+    # its completion for each set of adjacent output row groups.
+    half = tile_words//2
+    w_sizes = f'[{chunks},{cores},2,{half}][{tile_words},{chunks*tile_words},{half},1]'
+    weight_dma = '\n'.join(
+      f'      aiex.npu.dma_memcpy_nd(%w[0,0,0,{row*cores*chunks*tile_words}]{w_sizes}) '
+      f'{{metadata = @weights, id = 1 : i64, issue_token = true}} : {weights}\n      aiex.npu.dma_wait {{symbol = @weights}}'
+      for row in range(rows))
+  else:
+    weight_dma = f'      aiex.npu.dma_memcpy_nd(%w[0,0,0,0][1,1,1,{weight_words}][0,0,0,1]) {{metadata = @weights, id = 1 : i64}} : {weights}'
+  layout = '\n'.join(declarations+fifos+core_loops)
+  return f'''module {{
+  aie.device(npu2_1col) {{
+    %shim = aie.tile(0, 0)
+    func.func private @q4k_reset({c}) attributes {{link_with = "kernel.o"}}
+    func.func private @q4k_accumulate({a}, {b}, {c}, i32) attributes {{link_with = "kernel.o"}}
+{layout}
+    aie.runtime_sequence(%a : {a}, %w : {weights}, %c : {result}) {{
+      aiex.npu.dma_memcpy_nd(%c[0,0,0,0][1,1,1,{n}][0,0,0,1]) {{metadata = @result, id = 2 : i64}} : {result}
+      aiex.npu.dma_memcpy_nd(%a[0,0,0,0][1,1,1,{k}][0,0,0,1]) {{metadata = @activation, id = 0 : i64}} : {a}
+{weight_dma}
+      aiex.npu.dma_wait {{symbol = @result}}
+    }}
+  }}
+}}'''

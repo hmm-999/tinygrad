@@ -19,7 +19,7 @@ from tinygrad.runtime import ops_xdna
 from tinygrad.runtime.ops_xdna import XDNAProgram
 from tinygrad.runtime.support.xdna import XDNA
 
-CATEGORIES = ('gemm','matvec','gather','window','generic')
+CATEGORIES = ('gemm','matvec','q4k_gemv','gather','window','generic')
 
 class XDNAProfile:
   def __init__(self, path:pathlib.Path, metadata:dict, *, profile_packing:bool=False):

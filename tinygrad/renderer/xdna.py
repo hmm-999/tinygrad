@@ -160,11 +160,11 @@ class XDNACompiler(Compiler):
     spec = json.loads(src)
     with tempfile.TemporaryDirectory(prefix='tinygrad-xdna-') as tmp:
       root = pathlib.Path(tmp)
-      cxx = spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
+      cxx = 'q4k_gemv' in spec or spec.get('gemm',{}).get('input_dtype') == 'bfloat16'
       filename = 'kernel.cpp' if cxx else 'kernel.c'
       (root/filename).write_text(spec['source'])
-      design = spec.pop('design') if spec.get('direct_gemm') else tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),
-                                                                                spec.get('gemm',{}).get('compute_tiles',1))
+      design = spec.pop('design') if 'q4k_gemv' in spec or spec.get('direct_gemm') else \
+        tile_program(spec['size'],spec.get('batch',1),spec.get('output_size'),spec.get('gemm',{}).get('compute_tiles',1))
       (root/'design.mlir').write_text(design)
       commands = [
         [self.peano+'/bin/'+('clang++' if cxx else 'clang'), '--target=aie2p-none-unknown-elf', '-O2', '-c', '-ffreestanding', '-fno-builtin',

@@ -210,6 +210,22 @@ class TestXDNACompilerContract(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('RUN_XDNA') == '1', 'set RUN_XDNA=1 for real NPU execution')
 class TestXDNAHardware(unittest.TestCase):
+  def check_packed_q4k(self):
+    import numpy as np
+    from extra.xdna.q4k_weights import decode_q4k
+    from tinygrad import Tensor
+    from tinygrad.renderer.xdna_q4k import q4k_gemv
+    rng = np.random.default_rng(92)
+    tiles = rng.integers(0,256,size=(4,8,4736),dtype=np.uint8)
+    # Two exact BF16 superblock factors keep the sums within FP32's integer precision on the sparse input.
+    tiles[...,4608:4672].view('<u2')[:] = 0x3a80
+    tiles[...,4672:].view('<u2')[:] = 0xbb00
+    x = np.zeros(2048,dtype=np.float32)
+    x[[0,255,256,1023,2047]] = [1,-1,2,-2,1]
+    expected = decode_q4k(tiles).astype(np.float64) @ x.astype(np.float64)
+    result = q4k_gemv(Tensor(x,device='XDNA'),Tensor(tiles,device='XDNA')).numpy()
+    np.testing.assert_array_equal(result,expected)
+
   def check_direct_gemm_views(self):
     import numpy as np
     from extra.xdna.bf16_bench import metadata, signature, widen
@@ -458,6 +474,7 @@ class TestXDNAHardware(unittest.TestCase):
     self.check_bf16()
     self.check_deep_bf16_tiles()
     self.check_direct_gemm_views()
+    self.check_packed_q4k()
     self.check_prefix_matvec(64,(1,20,63,64,65,129,1023,1024,20))
     self.check_prefix_matvec(35,(65,129))
     import numpy as np

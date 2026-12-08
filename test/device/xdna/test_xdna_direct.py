@@ -20,6 +20,25 @@ def metadata():
           'size':gemm_layout((m,n,k),2,192)[-1],'batch':16}
 
 class TestXDNADirect(unittest.TestCase):
+  def test_qwen_projection_bands(self):
+    with Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0,XDNA_DIRECT_GEMM=1):
+      for m,n in ((1,6144),(3,6144),(4,2080)):
+        a,w = [Tensor.empty(*s,device='XDNA',dtype=dtypes.bfloat16) for s in ((m,2048),(n,2048))]
+        graph = a.float().matmul(w.float().T,dtype=dtypes.float32).schedule_linear()
+        specs = [json.loads(to_program(c.body,renderer()).src[2].arg) for c in graph.src if c.op is Ops.CALL and c.body.op is Ops.SINK]
+        spec, = (s for s in specs if 'gemm' in s)
+        self.assertTrue(spec['direct_gemm'])
+        self.assertEqual(spec['gemm']['shape'],[m,n,2048])
+        spec.pop('source')
+        design = spec.pop('design')
+        validate_gemm(spec)
+        self.assertEqual(design.count('metadata = @activation'),1)
+        self.assertEqual(design.count('dma_wait'),(n+2047)//2048)
+        for first in range(0,n,2048):
+          count = min(64,(n-first)//32)
+          self.assertIn(f'%b[0,0,0,{first*1024}][{count},32,32,32][32768,32,1024,1]',design)
+          self.assertIn(f'%c[0,0,0,{first}][1,{count},{m},32][0,32,{n},1]',design)
+
   def test_cached_tensor_matmul_obeys_compiler_mode(self):
     with Context(DEV='XDNA::aie2p',ALLOW_DEVICE_USAGE=0):
       a,w = (Tensor.empty(*shape,device='XDNA',dtype=dtypes.bfloat16) for shape in ((3,576),(192,576)))
